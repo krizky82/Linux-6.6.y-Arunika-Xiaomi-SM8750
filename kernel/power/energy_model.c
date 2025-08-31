@@ -754,7 +754,7 @@ static void em_check_capacity_update(void)
 	struct em_perf_state *table;
 	struct em_perf_domain *pd;
 	unsigned long cpu_capacity;
-	int cpu;
+	int cpu, failed_cpus = 0;
 
 	if (!zalloc_cpumask_var(&cpu_done_mask, GFP_KERNEL)) {
 		pr_warn("no free memory\n");
@@ -772,10 +772,8 @@ static void em_check_capacity_update(void)
 
 		policy = cpufreq_cpu_get(cpu);
 		if (!policy) {
-			pr_debug("Accessing cpu%d policy failed\n", cpu);
-			schedule_delayed_work(&em_update_work,
-					      msecs_to_jiffies(1000));
-			break;
+			failed_cpus++;
+			continue;
 		}
 		cpufreq_cpu_put(policy);
 
@@ -806,6 +804,9 @@ static void em_check_capacity_update(void)
 		dev = get_cpu_device(cpu);
 		em_adjust_new_capacity(dev, pd, cpu_capacity);
 	}
+
+	if (failed_cpus)
+		schedule_delayed_work(&em_update_work, msecs_to_jiffies(1000));
 
 	free_cpumask_var(cpu_done_mask);
 }
