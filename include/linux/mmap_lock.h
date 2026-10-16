@@ -2,6 +2,7 @@
 #define _LINUX_MMAP_LOCK_H
 
 #include <linux/kcsan-checks.h>
+#include <linux/limits.h>
 #include <linux/lockdep.h>
 #include <linux/mm_types.h>
 #include <linux/mmdebug.h>
@@ -113,17 +114,35 @@ struct vm_area_struct *lock_next_vma(struct mm_struct *mm,
  * If you want to call this manually anyway, keep in mind that this will release
  * *all* VMA write locks, including ones from further up the stack.
  */
+void __mm_reset_vma_seqcounts(struct mm_struct *mm);
+
 static inline void vma_end_write_all(struct mm_struct *mm)
 {
+	unsigned int seq;
+
 	mmap_assert_write_locked(mm);
 	/*
 	 * Nobody can concurrently modify mm->mm_lock_seq due to exclusive
 	 * mmap_lock being held.
+	 */
+	seq = (unsigned int)mm->mm_lock_seq + 1;
+	/*
+	 * A VMA's vm_lock_seq is not updated on unlock, so a stale value would
+	 * alias mm->mm_lock_seq again 2^32 write lock/unlock cycles later and
+	 * the VMA would look write-locked while readers hold its lock. Twice
+	 * per cycle, before storing 0x7fffffff or 0xffffffff (-1, also the
+	 * value fresh VMAs start with), stamp every VMA with the current
+	 * sequence count, as if write-locked now: that value is the last one
+	 * to come round again, and the next reset comes 2^31 cycles earlier.
+	 */
+	if (unlikely((seq & INT_MAX) == INT_MAX))
+		__mm_reset_vma_seqcounts(mm);
+	/*
 	 * We need RELEASE semantics here to ensure that preceding stores into
 	 * the VMA take effect before we unlock it with this store.
 	 * Pairs with ACQUIRE semantics in vma_start_read().
 	 */
-	smp_store_release(&mm->mm_lock_seq, mm->mm_lock_seq + 1);
+	smp_store_release(&mm->mm_lock_seq, (int)seq);
 }
 #else
 static inline bool mmap_lock_speculate_try_begin(struct mm_struct *mm, unsigned int *seq)

@@ -6265,6 +6265,25 @@ fallback:
 
 	return vma;
 }
+
+/*
+ * Called from vma_end_write_all() with the mmap write lock held, twice per
+ * 2^32 mm->mm_lock_seq cycles: give every VMA the current sequence count so
+ * no stale vm_lock_seq can match mm->mm_lock_seq before the next reset.
+ *
+ * No VMA writer can run concurrently. Readers either see the old value or
+ * one that makes vma_start_read() bail until mm->mm_lock_seq is advanced by
+ * our caller, exactly as for a VMA write-locked in this cycle.
+ */
+void __mm_reset_vma_seqcounts(struct mm_struct *mm)
+{
+	struct vm_area_struct *vma;
+	VMA_ITERATOR(vmi, mm, 0);
+
+	mmap_assert_write_locked(mm);
+	for_each_vma(vmi, vma)
+		WRITE_ONCE(vma->vm_lock_seq, mm->mm_lock_seq);
+}
 #endif /* CONFIG_PER_VMA_LOCK */
 
 #ifndef __PAGETABLE_P4D_FOLDED
