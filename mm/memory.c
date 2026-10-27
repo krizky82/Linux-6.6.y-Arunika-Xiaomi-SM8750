@@ -6199,21 +6199,43 @@ static struct vm_area_struct *lock_next_vma_under_mmap_lock(struct mm_struct *mm
 	return vma;
 }
 
+/*
+ * Is there no VMA in [start, last]? One walk to @start reads the entry or
+ * gap there from a single version of the tree, so a VMA mapped throughout
+ * either is found or ends the gap before @last; unlike vma_next() resuming
+ * from a stale range, it cannot step over it.
+ */
+static bool vma_range_is_empty(struct mm_struct *mm, unsigned long start,
+			       unsigned long last)
+{
+	VMA_ITERATOR(vmi, mm, start);
+
+	return !vma_iter_load(&vmi) && vma_iter_end(&vmi) - 1 >= last;
+}
+
 struct vm_area_struct *lock_next_vma(struct mm_struct *mm,
 				     struct vma_iterator *vmi,
 				     unsigned long from_addr)
 {
 	struct vm_area_struct *vma;
-	unsigned int mm_wr_seq;
-	bool mmap_unlocked;
 
 	RCU_LOCKDEP_WARN(!rcu_read_lock_held(), "no rcu read lock held");
 retry:
-	/* Start mmap_lock speculation in case we need to verify the vma later */
-	mmap_unlocked = mmap_lock_speculate_try_begin(mm, &mm_wr_seq);
+	/*
+	 * On 6.6 mm->mm_lock_seq only changes on mmap write unlock, so
+	 * mmap_lock speculation cannot tell that a writer holds the lock and
+	 * the tree must always be treated as possibly changed. Never trust
+	 * the iterator's position from the previous call: after a split or a
+	 * merge it can step past a VMA that has not been reported yet.
+	 */
+	vma_iter_set(vmi, from_addr);
 	vma = vma_next(vmi);
-	if (!vma)
-		return NULL;
+	if (!vma) {
+		/* No reason to fall back if nothing is left in range. */
+		if (vma_range_is_empty(mm, from_addr, ULONG_MAX))
+			return NULL;
+		goto fallback;
+	}
 
 	if (!vma_start_read(vma))
 		goto fallback;
@@ -6243,14 +6265,9 @@ retry:
 	 * installed ahead of it. Otherwise we might observe a gap that should
 	 * not be there.
 	 */
-	if (from_addr < vma->vm_start) {
-		/* Verify only if the address space might have changed since vma lookup. */
-		if (!mmap_unlocked || mmap_lock_speculate_retry(mm, mm_wr_seq)) {
-			vma_iter_set(vmi, from_addr);
-			if (vma != vma_next(vmi))
-				goto fallback_unlock;
-		}
-	}
+	if (from_addr < vma->vm_start &&
+	    !vma_range_is_empty(mm, from_addr, vma->vm_start - 1))
+		goto fallback_unlock;
 
 	return vma;
 
