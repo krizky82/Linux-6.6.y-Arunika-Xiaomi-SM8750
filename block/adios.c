@@ -30,7 +30,7 @@
 #include "blk-mq.h"
 #include "blk-mq-sched.h"
 
-#define ADIOS_VERSION "3.3.0+fg3.2"
+#define ADIOS_VERSION "3.3.0+fg3.3"
 
 /* Android / HyperOS I/O levels (StrelitziaApus, "+fg"):
  *
@@ -150,6 +150,9 @@ static const u8  default_fg_bypass = 1;
 // ... but at most this many in a row before one batch request goes
 static const u32 default_fg_bypass_burst = 8;
 #define ADIOS_FG_BYPASS_BURST_MAX 1024
+// fg3.3: writes and async I/O may hold at most this share of the
+// scheduler tags, so reads always find a free one (upstream: 100%)
+static const u8  default_async_depth_pct = 75;
 // cpuset (Android) and blkio (HyperOS) group names -> level
 static const char default_level_map[] =
 	"top-app:0 foreground_window:0 audio-app:0 camera-daemon:0 vip:0 "
@@ -326,6 +329,7 @@ struct adios_data {
 	u32 batch_actual_max_size[ADIOS_OPTYPES];
 	u32 batch_actual_max_total;
 	u32 async_depth;
+	u8  async_depth_pct;	// fg3.3: share of tags writes/async may hold
 	u32 lat_model_latency_limit;
 	u8  bq_refill_below_ratio;
 	u8  is_rotational;
@@ -1057,7 +1061,14 @@ static void adios_depth_updated(struct blk_mq_hw_ctx *hctx) {
 	struct adios_data *ad = q->elevator->elevator_data;
 	struct blk_mq_tags *tags = hctx->sched_tags;
 
-	ad->async_depth = q->nr_requests;
+	/*
+	 * fg3.3: keep a share of the scheduler tags free for reads. ADIOS
+	 * deliberately keeps the device queue short, so under heavy writes
+	 * the writes wait inside the scheduler holding tags; with all tags
+	 * held, a foreground read waited 100-300 ms just to get one.
+	 */
+	ad->async_depth = max_t(u32, 1, q->nr_requests *
+				READ_ONCE(ad->async_depth_pct) / 100);
 
 	/* per-level depths can go down to one tag per word, so tell sbitmap
 	 * the minimum (as 6.6's mq-deadline does) to keep wakeups correct */
@@ -1888,6 +1899,7 @@ static int adios_init_sched(struct request_queue *q, struct elevator_type *e) {
 	ad->fg_bypass = default_fg_bypass;
 	ad->fg_bypass_burst = default_fg_bypass_burst;
 	ad->fg_streak = 0;
+	ad->async_depth_pct = default_async_depth_pct;	/* before init_hctx */
 	{
 		struct adios_level_map *m = adios_parse_level_map(default_level_map);
 
@@ -2415,6 +2427,32 @@ static ssize_t adios_fg_bypass_burst_store(
 	return count;
 }
 
+// fg3.3: share of scheduler tags writes/async may hold (1..100)
+static ssize_t adios_async_depth_pct_show(struct elevator_queue *e, char *page) {
+	struct adios_data *ad = e->elevator_data;
+	return sprintf(page, "%u\n", READ_ONCE(ad->async_depth_pct));
+}
+
+static ssize_t adios_async_depth_pct_store(
+		struct elevator_queue *e, const char *page, size_t count) {
+	struct adios_data *ad = e->elevator_data;
+	unsigned int v;
+
+	if (kstrtouint(page, 10, &v) || v < 1 || v > 100)
+		return -EINVAL;
+	WRITE_ONCE(ad->async_depth_pct, v);
+	WRITE_ONCE(ad->async_depth,
+		   max_t(u32, 1, ad->queue->nr_requests * v / 100));
+	return count;
+}
+
+// fg3.3: resulting tag limit for writes/async (read-only)
+static ssize_t adios_async_depth_show(struct elevator_queue *e, char *page) {
+	struct adios_data *ad = e->elevator_data;
+	return sprintf(page, "%u of %lu\n", READ_ONCE(ad->async_depth),
+		       ad->queue->nr_requests);
+}
+
 // Define sysfs attributes for dynamic thresholds
 #define SHRINK_THRESHOLD_ATTR_RW(name, model_field, min_value, max_value) \
 static ssize_t adios_shrink_##name##_store( \
@@ -2494,6 +2532,8 @@ static struct elv_fs_entry adios_sched_attrs[] = {
 	AD_ATTR_RW(level_stats),
 	AD_ATTR_RW(fg_bypass),
 	AD_ATTR_RW(fg_bypass_burst),
+	AD_ATTR_RW(async_depth_pct),
+	AD_ATTR_RO(async_depth),
 
 	AD_ATTR_WO(reset_bq_stats),
 	AD_ATTR_WO(reset_lat_model),
