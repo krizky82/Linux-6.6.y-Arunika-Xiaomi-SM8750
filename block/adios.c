@@ -18,6 +18,7 @@
 #include <linux/timekeeping.h>
 #include <linux/percpu.h>
 #include <linux/string.h>
+#include <linux/ctype.h>
 #include <linux/list_sort.h>
 #include <linux/rcupdate.h>
 #include <linux/cgroup.h>
@@ -29,25 +30,32 @@
 #include "blk-mq.h"
 #include "blk-mq-sched.h"
 
-#define ADIOS_VERSION "3.3.0+fg1"
+#define ADIOS_VERSION "3.3.0+fg2"
 
-/* Foreground I/O priority (StrelitziaApus, "+fg"):
+/* Android / HyperOS I/O levels (StrelitziaApus, "+fg"):
  *
  * Plain ADIOS ignores I/O priority: every synchronous request gets
  * deadline = start time (FIFO), so the app on screen waits behind a
  * background app's I/O that arrived a moment earlier.
  *
- * Here a request is marked foreground when it is submitted (in
- * ->prepare_request(), i.e. in the submitting task's context) by:
- * - a task in Android's "top-app" cpuset (the app on screen), or
- * - a task using the real-time I/O class (IOPRIO_CLASS_RT).
- * Kernel threads (writeback, kworkers) and IOPRIO_CLASS_IDLE are never
- * foreground.
+ * Like Xiaomi's cpq scheduler (block/cpq/cpq.c in MiCode piano-w-oss,
+ * GPL-2.0), every request gets one of five levels (0 = most urgent),
+ * decided in the submitting task's context (->limit_depth() and
+ * ->prepare_request()):
+ * - IOPRIO_CLASS_RT -> 0, IOPRIO_CLASS_IDLE -> 4;
+ * - kernel threads (writeback, kworkers) -> 2 (neutral);
+ * - otherwise the task's cpuset name and then its blkio cgroup name are
+ *   looked up in level_map (blkio wins: that is where HyperOS puts its
+ *   explicit I/O decisions - vip/hipri/lowpri/limit, cf. blkio.cpq.level);
+ *   unmapped names -> 2;
+ * - binder passes the caller's scheduler priority to the thread serving
+ *   it, so a task at nice <= inherit_nice is raised to at least level 1.
  *
- * A foreground request's deadline is moved fg_boost earlier (default 4ms,
- * sysfs fg_boost_us, 0 = off). It therefore overtakes background requests
- * that arrived at most fg_boost before it. Background I/O cannot starve:
- * its extra wait is bounded by fg_boost.
+ * Per level:
+ * - level_shift_us moves the deadline earlier (negative) or later
+ *   (positive). Bounded shifts: no level can starve another.
+ * - level_depth_pct caps the share of scheduler tags a level may hold,
+ *   so low levels cannot fill the device queue (cpq: 100,100,100,75,50).
  */
 
 /* Request Types:
@@ -116,11 +124,24 @@ static u8  default_bq_refill_below_ratio = 20;
 static u64 default_lat_model_latency_limit = 500 * NSEC_PER_MSEC;
 // Batch ordering strategy
 static u64 default_batch_order = 0;
-// Foreground boost: how much earlier a foreground request's deadline is
-static u64 default_fg_boost = 4 * NSEC_PER_MSEC;
-#define ADIOS_FG_BOOST_MAX (100 * NSEC_PER_MSEC)
-// Android cpuset holding the app on screen
-#define ADIOS_FG_CPUSET "top-app"
+// Android / HyperOS I/O levels (see "+fg" above)
+#define ADIOS_LEVELS            5
+#define ADIOS_LEVEL_DEFAULT     2
+#define ADIOS_LEVEL_SHIFT_MAX_US 100000
+#define ADIOS_MAP_MAX           24
+#define ADIOS_MAP_NAME_LEN      24
+#define ADIOS_INHERIT_NICE_OFF  (-21)
+static const s32 default_level_shift_us[ADIOS_LEVELS] =
+	{ -4000, -2000, 0, 2000, 6000 };
+static const u8 default_level_depth_pct[ADIOS_LEVELS] =
+	{ 100, 100, 100, 75, 50 };
+static const int default_inherit_nice = -4;
+// cpuset (Android) and blkio (HyperOS) group names -> level
+static const char default_level_map[] =
+	"top-app:0 foreground_window:0 audio-app:0 camera-daemon:0 vip:0 "
+	"hipri:1 foreground:1 "
+	"background:3 l-background:3 system-background:3 lowpri:3 "
+	"restricted:4 limit:4";
 
 /* Compliance Flags:
  * 0x1: Async requests will not be reordered based on the predicted latency
@@ -307,12 +328,24 @@ struct adios_data {
 	mempool_t *rq_data_pool;
 	struct kmem_cache *dl_group_pool;
 
-	// Foreground I/O priority
-	u64 fg_boost;
-	atomic64_t fg_rqs;
-	atomic64_t all_rqs;
+	// Android / HyperOS I/O levels
+	struct adios_level_map __rcu *level_map;
+	s64 level_shift[ADIOS_LEVELS];		// ns, < 0 = earlier deadline
+	u8  level_depth_pct[ADIOS_LEVELS];
+	int inherit_nice;
+	atomic64_t level_rqs[ADIOS_LEVELS];
 
 	struct request_queue *queue;
+};
+
+// Group name -> level table (cpuset and blkio cgroup names)
+struct adios_level_map {
+	struct rcu_head rcu;
+	int nr;
+	struct {
+		char name[ADIOS_MAP_NAME_LEN];
+		u8 level;
+	} e[ADIOS_MAP_MAX];
 };
 
 // List of requests with the same deadline in the deadline-sorted tree
@@ -332,7 +365,7 @@ struct adios_rq_data {
 	u64 pred_lat;
 	u32 block_size;
 	bool managed;
-	bool fg;	// submitted by the foreground app (see "+fg" above)
+	u8  level;	// Android / HyperOS I/O level (see "+fg" above)
 } __attribute__((aligned(64)));
 
 static const int adios_prio_to_wmult[40] = {
@@ -771,12 +804,15 @@ static void add_to_dl_tree(
 			rd->deadline += rd->pred_lat;
 	}
 
-	/* Foreground boost: overtake background requests that arrived at
-	 * most fg_boost earlier; bounded, so background cannot starve. */
-	if (rd->fg) {
-		u64 boost = READ_ONCE(ad->fg_boost);
+	/* Level shift: urgent levels move earlier, background later; the
+	 * shifts are bounded, so no level can starve another. */
+	{
+		s64 shift = READ_ONCE(ad->level_shift[rd->level]);
 
-		rd->deadline -= min(boost, rd->deadline);
+		if (shift < 0)
+			rd->deadline -= min((u64)-shift, rd->deadline);
+		else
+			rd->deadline += shift;
 	}
 
 	// Now quantize the deadline (-> dlg->deadline == RB-Tree key)
@@ -850,25 +886,144 @@ static void remove_request(struct adios_data *ad, struct request *rq) {
 		q->last_merge = NULL;
 }
 
-// We limit the depth of request allocation for asynchronous and write requests
+// Level of a group name in @m, or -1 if not mapped
+static int adios_map_lookup(const struct adios_level_map *m, const char *name) {
+	int i;
+
+	if (!m || !name || !*name)
+		return -1;
+	for (i = 0; i < m->nr; i++)
+		if (!strcmp(m->e[i].name, name))
+			return m->e[i].level;
+	return -1;
+}
+
+/*
+ * Parse "name:level name:level ..." (whitespace separated, level 0..4,
+ * at most ADIOS_MAP_MAX entries) into a newly allocated map.
+ */
+static struct adios_level_map *adios_parse_level_map(const char *text) {
+	struct adios_level_map *m;
+	const char *p = text;
+
+	m = kzalloc(sizeof(*m), GFP_KERNEL);
+	if (!m)
+		return ERR_PTR(-ENOMEM);
+
+	for (;;) {
+		const char *tok, *colon;
+		size_t len, nlen;
+		unsigned int level;
+		char lvl[4];
+
+		p = skip_spaces(p);
+		if (!*p)
+			break;
+		tok = p;
+		while (*p && !isspace(*p))
+			p++;
+		len = p - tok;
+		colon = memchr(tok, ':', len);
+		if (!colon || m->nr >= ADIOS_MAP_MAX)
+			goto invalid;
+		nlen = colon - tok;
+		if (!nlen || nlen >= ADIOS_MAP_NAME_LEN ||
+		    len - nlen - 1 == 0 || len - nlen - 1 >= sizeof(lvl))
+			goto invalid;
+		memcpy(lvl, colon + 1, len - nlen - 1);
+		lvl[len - nlen - 1] = '\0';
+		if (kstrtouint(lvl, 10, &level) || level >= ADIOS_LEVELS)
+			goto invalid;
+		memcpy(m->e[m->nr].name, tok, nlen);
+		m->e[m->nr].name[nlen] = '\0';
+		m->e[m->nr].level = level;
+		m->nr++;
+	}
+	return m;
+
+invalid:
+	kfree(m);
+	return ERR_PTR(-EINVAL);
+}
+
+static inline const char *adios_css_name(struct cgroup_subsys_state *css) {
+	/* Android creates its cpuset/blkio groups at boot, never renames them */
+	if (css && css->cgroup && css->cgroup->kn)
+		return css->cgroup->kn->name;
+	return NULL;
+}
+
+/*
+ * I/O level (0 = most urgent) of the current task, see "+fg" above.
+ * Called in the submitting task's context.
+ */
+static u8 adios_current_level(struct adios_data *ad, unsigned short ioprio) {
+	const struct adios_level_map *m;
+	u16 class = IOPRIO_PRIO_CLASS(ioprio);
+	int level = ADIOS_LEVEL_DEFAULT, l;
+
+	if (class == IOPRIO_CLASS_RT)
+		return 0;
+	if (class == IOPRIO_CLASS_IDLE)
+		return ADIOS_LEVELS - 1;
+	/* writeback, kworkers etc. act on behalf of everyone */
+	if (current->flags & PF_KTHREAD)
+		return ADIOS_LEVEL_DEFAULT;
+
+	rcu_read_lock();
+	m = rcu_dereference(ad->level_map);
+#ifdef CONFIG_CPUSETS
+	l = adios_map_lookup(m, adios_css_name(task_css(current, cpuset_cgrp_id)));
+	if (l >= 0)
+		level = l;
+#endif
+#ifdef CONFIG_BLK_CGROUP
+	/* HyperOS' explicit I/O decisions (blkio groups) win over the cpuset */
+	l = adios_map_lookup(m, adios_css_name(task_css(current, io_cgrp_id)));
+	if (l >= 0)
+		level = l;
+#endif
+	rcu_read_unlock();
+
+	/* binder hands the caller's scheduler priority to the serving thread */
+	if (level > 1 && task_nice(current) <= READ_ONCE(ad->inherit_nice))
+		level = 1;
+
+	return level;
+}
+
+/*
+ * 6.6 sbitmap takes shallow_depth per word (ADIOS upstream targets 6.12+,
+ * where it is queue-wide): convert a queue-wide depth, as 6.6's
+ * mq-deadline dd_to_word_depth() did.
+ */
+static unsigned int adios_word_depth(struct blk_mq_hw_ctx *hctx,
+		unsigned int qdepth) {
+	struct sbitmap_queue *bt = &hctx->sched_tags->bitmap_tags;
+	const unsigned int nrr = hctx->queue->nr_requests;
+
+	return max(1U, ((qdepth << bt->sb.shift) + nrr - 1) / nrr);
+}
+
+/*
+ * Limit request allocation: asynchronous and write requests to async_depth
+ * (synchronous reads are exempt), and every request of a low level to its
+ * level_depth_pct share of the scheduler tags.
+ */
 static void adios_limit_depth(blk_opf_t opf, struct blk_mq_alloc_data *data) {
 	struct adios_data *ad = data->q->elevator->elevator_data;
+	const unsigned int nrr = data->q->nr_requests;
+	unsigned int depth = nrr;
+	u8 level = adios_current_level(ad, get_current_ioprio());
+	u8 pct = READ_ONCE(ad->level_depth_pct[level]);
 
-	// Do not throttle synchronous reads
-	if (op_is_sync(opf) && !op_is_write(opf))
-		return;
+	if (pct < 100)
+		depth = max(1U, nrr * pct / 100);
+	if (!(op_is_sync(opf) && !op_is_write(opf)))
+		depth = min(depth, ad->async_depth);
 
-	/*
-	 * sbitmap's __map_depth_with_shallow() has taken shallow_depth in
-	 * whole-queue units since 6.12 (the same release mq-deadline's
-	 * dd_to_word_depth() was dropped) and does the per-word division
-	 * itself. Passing an already per-word value here (the old
-	 * to_word_depth() helper) got it squared away: word_depth^2 /
-	 * sb->depth, silently capping async/write allocation at <= 64 tags
-	 * regardless of async_depth. Pass the raw queue-wide depth, matching
-	 * mq-deadline/kyber.
-	 */
-	data->shallow_depth = ad->async_depth;
+	if (depth < nrr)
+		data->shallow_depth = adios_word_depth(data->hctx, depth);
 }
 
 // The number of requests in the queue was notified from the block layer
@@ -879,7 +1034,9 @@ static void adios_depth_updated(struct blk_mq_hw_ctx *hctx) {
 
 	ad->async_depth = q->nr_requests;
 
-	sbitmap_queue_min_shallow_depth(&tags->bitmap_tags, ad->async_depth);
+	/* per-level depths can go down to one tag per word, so tell sbitmap
+	 * the minimum (as 6.6's mq-deadline does) to keep wakeups correct */
+	sbitmap_queue_min_shallow_depth(&tags->bitmap_tags, 1);
 }
 
 // Handle request merging after a merge operation
@@ -1041,39 +1198,6 @@ static void adios_insert_requests(struct blk_mq_hw_ctx *hctx,
 	blk_mq_free_requests(&free);
 }
 
-// Is @p in Android's foreground ("top-app") cpuset?
-static bool adios_task_in_fg_cpuset(struct task_struct *p) {
-	bool fg = false;
-#ifdef CONFIG_CPUSETS
-	struct cgroup_subsys_state *css;
-
-	rcu_read_lock();
-	css = task_css(p, cpuset_cgrp_id);
-	/* Android creates its cpuset groups at boot and never renames them */
-	if (css && css->cgroup && css->cgroup->kn && css->cgroup->kn->name)
-		fg = !strcmp(css->cgroup->kn->name, ADIOS_FG_CPUSET);
-	rcu_read_unlock();
-#endif
-	return fg;
-}
-
-/*
- * Classify @rq as foreground. Called from ->prepare_request(), which runs
- * in the context of the task submitting the I/O.
- */
-static bool adios_rq_is_foreground(struct adios_data *ad, struct request *rq) {
-	u16 class = IOPRIO_PRIO_CLASS(req_get_ioprio(rq));
-
-	if (!READ_ONCE(ad->fg_boost) || class == IOPRIO_CLASS_IDLE)
-		return false;
-	if (class == IOPRIO_CLASS_RT)
-		return true;
-	/* writeback, kworkers etc. act on behalf of everyone: background */
-	if (current->flags & PF_KTHREAD)
-		return false;
-	return adios_task_in_fg_cpuset(current);
-}
-
 // Prepare a request before it is inserted into the scheduler
 static void adios_prepare_request(struct request *rq) {
 	struct adios_data *ad = rq->q->elevator->elevator_data;
@@ -1082,10 +1206,9 @@ static void adios_prepare_request(struct request *rq) {
 	rd = mempool_alloc(ad->rq_data_pool, GFP_ATOMIC);
 	memset(rd, 0, sizeof(*rd));
 	rd->rq = rq;
-	rd->fg = adios_rq_is_foreground(ad, rq);
-	atomic64_inc(&ad->all_rqs);
-	if (rd->fg)
-		atomic64_inc(&ad->fg_rqs);
+	/* runs in the submitting task's context */
+	rd->level = adios_current_level(ad, req_get_ioprio(rq));
+	atomic64_inc(&ad->level_rqs[rd->level]);
 	rq->elv.priv[0] = rd;
 }
 
@@ -1600,9 +1723,18 @@ static int adios_init_sched(struct request_queue *q, struct elevator_type *e) {
 		default_global_latency_window_rotational:
 		default_global_latency_window;
 	ad->bq_refill_below_ratio = default_bq_refill_below_ratio;
-	ad->fg_boost = default_fg_boost;
-	atomic64_set(&ad->fg_rqs, 0);
-	atomic64_set(&ad->all_rqs, 0);
+	for (int i = 0; i < ADIOS_LEVELS; i++) {
+		ad->level_shift[i] = (s64)default_level_shift_us[i] * NSEC_PER_USEC;
+		ad->level_depth_pct[i] = default_level_depth_pct[i];
+		atomic64_set(&ad->level_rqs[i], 0);
+	}
+	ad->inherit_nice = default_inherit_nice;
+	{
+		struct adios_level_map *m = adios_parse_level_map(default_level_map);
+
+		/* without a map every task simply lands on the default level */
+		RCU_INIT_POINTER(ad->level_map, IS_ERR(m) ? NULL : m);
+	}
 	ad->lat_model_latency_limit = default_lat_model_latency_limit;
 	ad->batch_order = default_batch_order;
 	ad->compliance_flags = default_compliance_flags;
@@ -1672,6 +1804,7 @@ static void adios_exit_sched(struct elevator_queue *e) {
 
 	synchronize_rcu();
 
+	kfree(rcu_access_pointer(ad->level_map));
 	free_percpu(ad->pcpu_completion);
 	kfree(ad->aggr_buckets);
 
@@ -1944,41 +2077,127 @@ static ssize_t adios_version_show(struct elevator_queue *e, char *page) {
 	return sprintf(page, "%s\n", ADIOS_VERSION);
 }
 
-// Foreground boost in microseconds (0 = off)
-static ssize_t adios_fg_boost_us_show(struct elevator_queue *e, char *page) {
+// Group name -> level map, "name:level ..." (cpuset and blkio names)
+static ssize_t adios_level_map_show(struct elevator_queue *e, char *page) {
 	struct adios_data *ad = e->elevator_data;
-	return sprintf(page, "%llu\n", READ_ONCE(ad->fg_boost) / NSEC_PER_USEC);
+	const struct adios_level_map *m;
+	ssize_t len = 0;
+
+	rcu_read_lock();
+	m = rcu_dereference(ad->level_map);
+	for (int i = 0; m && i < m->nr; i++)
+		len += scnprintf(page + len, PAGE_SIZE - len, "%s%s:%u",
+				 i ? " " : "", m->e[i].name, m->e[i].level);
+	rcu_read_unlock();
+	len += scnprintf(page + len, PAGE_SIZE - len, "\n");
+	return len;
 }
 
-static ssize_t adios_fg_boost_us_store(
+static ssize_t adios_level_map_store(
 		struct elevator_queue *e, const char *page, size_t count) {
 	struct adios_data *ad = e->elevator_data;
-	unsigned long us;
-	int ret;
+	struct adios_level_map *new, *old;
 
-	ret = kstrtoul(page, 10, &us);
-	if (ret)
-		return ret;
-	if ((u64)us * NSEC_PER_USEC > ADIOS_FG_BOOST_MAX)
-		return -EINVAL;
-	WRITE_ONCE(ad->fg_boost, (u64)us * NSEC_PER_USEC);
+	new = adios_parse_level_map(page);
+	if (IS_ERR(new))
+		return PTR_ERR(new);
+	/* elevator sysfs stores are serialized by the elevator's sysfs_lock */
+	old = rcu_dereference_protected(ad->level_map, 1);
+	rcu_assign_pointer(ad->level_map, new);
+	if (old)
+		kfree_rcu(old, rcu);
 	return count;
 }
 
-// Requests classified as foreground / all requests (write anything: reset)
-static ssize_t adios_fg_stats_show(struct elevator_queue *e, char *page) {
+// Deadline shift per level in microseconds, "l0,l1,l2,l3,l4"
+static ssize_t adios_level_shift_us_show(struct elevator_queue *e, char *page) {
 	struct adios_data *ad = e->elevator_data;
-	s64 fg = atomic64_read(&ad->fg_rqs), all = atomic64_read(&ad->all_rqs);
+	ssize_t len = 0;
 
-	return sprintf(page, "foreground: %lld\ntotal     : %lld\n", fg, all);
+	for (int i = 0; i < ADIOS_LEVELS; i++)
+		len += sprintf(page + len, "%s%lld", i ? "," : "",
+			       READ_ONCE(ad->level_shift[i]) / (s64)NSEC_PER_USEC);
+	return len + sprintf(page + len, "\n");
 }
 
-static ssize_t adios_fg_stats_store(
+static ssize_t adios_level_shift_us_store(
+		struct elevator_queue *e, const char *page, size_t count) {
+	struct adios_data *ad = e->elevator_data;
+	int v[ADIOS_LEVELS];
+
+	if (sscanf(page, "%d,%d,%d,%d,%d", &v[0], &v[1], &v[2], &v[3], &v[4])
+			!= ADIOS_LEVELS)
+		return -EINVAL;
+	for (int i = 0; i < ADIOS_LEVELS; i++)
+		if (abs(v[i]) > ADIOS_LEVEL_SHIFT_MAX_US)
+			return -EINVAL;
+	for (int i = 0; i < ADIOS_LEVELS; i++)
+		WRITE_ONCE(ad->level_shift[i], (s64)v[i] * NSEC_PER_USEC);
+	return count;
+}
+
+// Share of scheduler tags a level may hold, "l0,l1,l2,l3,l4" (1..100)
+static ssize_t adios_level_depth_pct_show(struct elevator_queue *e, char *page) {
+	struct adios_data *ad = e->elevator_data;
+	ssize_t len = 0;
+
+	for (int i = 0; i < ADIOS_LEVELS; i++)
+		len += sprintf(page + len, "%s%u", i ? "," : "",
+			       READ_ONCE(ad->level_depth_pct[i]));
+	return len + sprintf(page + len, "\n");
+}
+
+static ssize_t adios_level_depth_pct_store(
+		struct elevator_queue *e, const char *page, size_t count) {
+	struct adios_data *ad = e->elevator_data;
+	unsigned int v[ADIOS_LEVELS];
+
+	if (sscanf(page, "%u,%u,%u,%u,%u", &v[0], &v[1], &v[2], &v[3], &v[4])
+			!= ADIOS_LEVELS)
+		return -EINVAL;
+	for (int i = 0; i < ADIOS_LEVELS; i++)
+		if (v[i] < 1 || v[i] > 100)
+			return -EINVAL;
+	for (int i = 0; i < ADIOS_LEVELS; i++)
+		WRITE_ONCE(ad->level_depth_pct[i], v[i]);
+	return count;
+}
+
+// Tasks at nice <= inherit_nice count as at least level 1 (-21 = off)
+static ssize_t adios_inherit_nice_show(struct elevator_queue *e, char *page) {
+	struct adios_data *ad = e->elevator_data;
+	return sprintf(page, "%d\n", READ_ONCE(ad->inherit_nice));
+}
+
+static ssize_t adios_inherit_nice_store(
+		struct elevator_queue *e, const char *page, size_t count) {
+	struct adios_data *ad = e->elevator_data;
+	int nice;
+
+	if (kstrtoint(page, 10, &nice) ||
+	    nice < ADIOS_INHERIT_NICE_OFF || nice > MAX_NICE)
+		return -EINVAL;
+	WRITE_ONCE(ad->inherit_nice, nice);
+	return count;
+}
+
+// Requests per level since boot or last reset (write anything: reset)
+static ssize_t adios_level_stats_show(struct elevator_queue *e, char *page) {
+	struct adios_data *ad = e->elevator_data;
+	ssize_t len = 0;
+
+	for (int i = 0; i < ADIOS_LEVELS; i++)
+		len += sprintf(page + len, "level %d: %lld\n", i,
+			       atomic64_read(&ad->level_rqs[i]));
+	return len;
+}
+
+static ssize_t adios_level_stats_store(
 		struct elevator_queue *e, const char *page, size_t count) {
 	struct adios_data *ad = e->elevator_data;
 
-	atomic64_set(&ad->fg_rqs, 0);
-	atomic64_set(&ad->all_rqs, 0);
+	for (int i = 0; i < ADIOS_LEVELS; i++)
+		atomic64_set(&ad->level_rqs[i], 0);
 	return count;
 }
 
@@ -2054,8 +2273,11 @@ static struct elv_fs_entry adios_sched_attrs[] = {
 
 	AD_ATTR_RW(read_priority),
 
-	AD_ATTR_RW(fg_boost_us),
-	AD_ATTR_RW(fg_stats),
+	AD_ATTR_RW(level_map),
+	AD_ATTR_RW(level_shift_us),
+	AD_ATTR_RW(level_depth_pct),
+	AD_ATTR_RW(inherit_nice),
+	AD_ATTR_RW(level_stats),
 
 	AD_ATTR_WO(reset_bq_stats),
 	AD_ATTR_WO(reset_lat_model),
