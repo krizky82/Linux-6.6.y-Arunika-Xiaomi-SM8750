@@ -5394,6 +5394,16 @@ place_entity(struct cfs_rq *cfs_rq, struct sched_entity *se, int flags)
 	 * EEVDF: vd_i = ve_i + r_i/w_i
 	 */
 	se->deadline = se->vruntime + vslice;
+#ifdef CONFIG_SCHED_BORE
+	/* Sleep credit: a woken sleeper gets an earlier deadline (BORE 7.0.0) */
+	if (likely(sched_bore) && sched_credit_cap_us &&
+	    entity_is_task(se) && (flags & ENQUEUE_WAKEUP)) {
+		u64 credit = bore_credit_ns(se, rq_clock(rq_of(cfs_rq)));
+
+		if (credit && se->deadline > credit)
+			se->deadline -= credit;
+	}
+#endif // CONFIG_SCHED_BORE
 	trace_android_rvh_place_entity(cfs_rq, se, flags, &vruntime);
 }
 
@@ -7012,6 +7022,7 @@ static void dequeue_task_fair(struct rq *rq, struct task_struct *p, int flags)
 		if (cfs_rq->curr == se)
 			update_curr(cfs_rq);
 		restart_burst(se);
+		bore_note_sleep(se, rq_clock(rq));
 	}
 #endif // CONFIG_SCHED_BORE
 

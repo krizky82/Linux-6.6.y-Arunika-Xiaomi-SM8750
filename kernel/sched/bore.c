@@ -40,9 +40,11 @@ uint __read_mostly sched_burst_cache_stop_count = 64;
 uint __read_mostly sched_burst_cache_lifetime   = 75000000;
 uint __read_mostly sched_deadline_boost_mask    = ENQUEUE_INITIAL
                                                 | ENQUEUE_WAKEUP;
+uint __read_mostly sched_credit_cap_us          = 16000;	/* 0 = off */
 static int __maybe_unused sixty_four     = 64;
 static int __maybe_unused maxval_u8      = 255;
 static int __maybe_unused maxval_12_bits = 4095;
+static uint __maybe_unused credit_cap_max_us = 1000000;	/* 1 s */
 
 #define MAX_BURST_PENALTY (39U <<2)
 
@@ -192,7 +194,33 @@ int sched_bore_alloc_cache(struct task_struct *p) {
 		return -ENOMEM;
 	init_burst_cache_pair(bc);
 	p->se.burst_cache = bc;
+	p->se.credit_sleep = 0;		/* not the parent's sleep */
 	return 0;
+}
+
+/*
+ * Sleep credit (backported from BORE 7.0.0).
+ * A task that slept gets its EEVDF deadline pulled earlier on wakeup by the
+ * time it slept, capped at sched_credit_cap_us, so it runs sooner than
+ * CPU-bound tasks that did not sleep. Both clocks are rq_clock() values.
+ */
+void bore_note_sleep(struct sched_entity *se, u64 now) {
+	se->credit_sleep = now;
+}
+
+u64 bore_credit_ns(struct sched_entity *se, u64 now) {
+	u64 cap = (u64)READ_ONCE(sched_credit_cap_us) * NSEC_PER_USEC;
+	u64 slept;
+
+	if (!se->credit_sleep)
+		return 0;
+
+	slept = now - se->credit_sleep;
+	if ((s64)slept <= 0)
+		return 0;		/* clocks of different rqs: be safe */
+
+	se->credit_sleep = 0;		/* consume once per sleep */
+	return min(slept, cap);
 }
 
 void sched_bore_free_cache(struct task_struct *p) {
@@ -362,6 +390,7 @@ void reset_task_bore(struct task_struct *p) {
 	p->se.burst.curr_burst_penalty = 0;
 	p->se.burst.burst_penalty = 0;
 	p->se.burst.burst_score = 0;
+	p->se.credit_sleep = 0;
 	for (int i = 0; i < 2; i++) {
 		struct sched_burst_cache *bc = &se_child_burst(&p->se)[i];
 		guard(spinlock)(&bc->lock);
@@ -472,6 +501,15 @@ static struct ctl_table sched_bore_sysctls[] = {
 		.maxlen		= sizeof(uint),
 		.mode		= 0644,
 		.proc_handler = proc_douintvec,
+	},
+	{
+		.procname	= "sched_credit_cap_us",
+		.data		= &sched_credit_cap_us,
+		.maxlen		= sizeof(uint),
+		.mode		= 0644,
+		.proc_handler = proc_douintvec_minmax,
+		.extra1		= SYSCTL_ZERO,
+		.extra2		= &credit_cap_max_us,
 	},
 };
 

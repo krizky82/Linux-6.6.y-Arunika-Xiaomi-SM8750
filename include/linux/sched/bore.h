@@ -19,6 +19,11 @@ extern uint __read_mostly sched_burst_penalty_scale;
 extern uint __read_mostly sched_burst_cache_stop_count;
 extern uint __read_mostly sched_burst_cache_lifetime;
 extern uint __read_mostly sched_deadline_boost_mask;
+extern uint __read_mostly sched_credit_cap_us;
+
+/* Sleep credit (from BORE 7.0.0): wake sleepers with an earlier deadline */
+extern void bore_note_sleep(struct sched_entity *se, u64 now);
+extern u64  bore_credit_ns(struct sched_entity *se, u64 now);
 
 extern void update_burst_score(struct sched_entity *se);
 extern void update_burst_penalty(struct sched_entity *se);

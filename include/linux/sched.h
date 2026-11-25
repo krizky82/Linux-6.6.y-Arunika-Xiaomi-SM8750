@@ -585,6 +585,8 @@ struct sched_entity {
 	 * 第四个保持原样 => sizeof(struct sched_entity) 不变、已有字段偏移不变。
 	 * __GENKSYMS__ 分支输出与官方逐字一致的声明 => genksyms CRC 不变。
 	 * child/group burst cache（26B）体积超标，改为旁路分配，指针存 reserved3。
+	 * reserved4 存 sleep credit 的入睡时间戳（BORE 7.0.0 的 credit_sleep），
+	 * 至此 4 个槽全部用完。
 	 */
 	union {
 		u64 android_kabi_reserved1;
@@ -605,7 +607,10 @@ struct sched_entity {
 		u64 android_kabi_reserved3;
 		void *burst_cache;
 	};
-	ANDROID_KABI_RESERVE(4);
+	union {
+		u64 android_kabi_reserved4;
+		u64 credit_sleep;	/* rq_clock at last sleep, 0 = none */
+	};
 #else
 	ANDROID_KABI_RESERVE(1);
 	ANDROID_KABI_RESERVE(2);
