@@ -117,10 +117,9 @@ static int cgroup_mt_check_v1(const struct xt_mtchk_param *par)
 		return -EINVAL;
 	}
 
-	info->priv = NULL;
-	if (info->has_path) {
-		if (strnlen(info->path, sizeof(info->path)) >= sizeof(info->path))
-			return -ENAMETOOLONG;
+	if (info->has_path &&
+	    strnlen(info->path, sizeof(info->path)) >= sizeof(info->path))
+		return -ENAMETOOLONG;
 #endif
 
 	info->priv = NULL;
@@ -192,10 +191,9 @@ static int cgroup_mt_check_v2(const struct xt_mtchk_param *par)
 		return -EINVAL;
 	}
 
-	info->priv = NULL;
-	if (info->has_path) {
-		if (strnlen(info->path, sizeof(info->path)) >= sizeof(info->path))
-			return -ENAMETOOLONG;
+	if (info->has_path &&
+	    strnlen(info->path, sizeof(info->path)) >= sizeof(info->path))
+		return -ENAMETOOLONG;
 #endif
 
 	info->priv = NULL;
