@@ -3969,15 +3969,29 @@ void reweight_entity(struct cfs_rq *cfs_rq, struct sched_entity *se,
 	}
 }
 
-void reweight_task(struct task_struct *p, int prio)
+void __reweight_task(struct task_struct *p, const struct load_weight *lw)
 {
 	struct sched_entity *se = &p->se;
 	struct cfs_rq *cfs_rq = cfs_rq_of(se);
 	struct load_weight *load = &se->load;
-	unsigned long weight = scale_load(sched_prio_to_weight[prio]);
 
-	reweight_entity(cfs_rq, se, weight);
-	load->inv_weight = sched_prio_to_wmult[prio];
+	reweight_entity(cfs_rq, se, lw->weight);
+	load->inv_weight = lw->inv_weight;
+}
+
+/*
+ * Exported, GKI ABI: keep the prio-based signature (and its CRC). Upstream
+ * changed it to take a load_weight in d32960528702; internal callers that
+ * need arbitrary weights (SCHED_IDLE) use __reweight_task() instead.
+ */
+void reweight_task(struct task_struct *p, int prio)
+{
+	struct load_weight lw = {
+		.weight		= scale_load(sched_prio_to_weight[prio]),
+		.inv_weight	= sched_prio_to_wmult[prio],
+	};
+
+	__reweight_task(p, &lw);
 }
 EXPORT_SYMBOL_GPL(reweight_task);
 
