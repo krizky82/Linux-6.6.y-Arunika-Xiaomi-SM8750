@@ -30,7 +30,7 @@
 #include "blk-mq.h"
 #include "blk-mq-sched.h"
 
-#define ADIOS_VERSION "3.3.0+fg3.1"
+#define ADIOS_VERSION "3.3.0+fg3.2"
 
 /* Android / HyperOS I/O levels (StrelitziaApus, "+fg"):
  *
@@ -1742,6 +1742,25 @@ static int adios_init_hctx(struct blk_mq_hw_ctx *hctx, unsigned int hctx_idx) {
 	return 0;
 }
 
+static void sideload_latency_model(
+		struct latency_model *model, u64 base, u64 slope);
+
+/*
+ * fg3.2: starting latency models for non-rotational devices, from this
+ * tablet's UFS 4.0 as learned by ADIOS (ns, ns/KiB). Loaded as a single
+ * sample each, so real measurements replace them within the first update.
+ */
+static const u64 default_seed_base[ADIOS_OPTYPES] = {
+	[ADIOS_READ]    = 100000,
+	[ADIOS_WRITE]   =  50000,
+	[ADIOS_DISCARD] = 400000,
+};
+static const u64 default_seed_slope[ADIOS_OPTYPES] = {
+	[ADIOS_READ]    =   2600,
+	[ADIOS_WRITE]   =   2500,
+	[ADIOS_DISCARD] =   1800,
+};
+
 // Initialize the scheduler-specific data when initializing the request queue
 static int adios_init_sched(struct request_queue *q, struct elevator_type *e) {
 	struct adios_data *ad;
@@ -1879,7 +1898,24 @@ static int adios_init_sched(struct request_queue *q, struct elevator_type *e) {
 	ad->batch_order = default_batch_order;
 	ad->compliance_flags = default_compliance_flags;
 
-	ad->models_stable = false;
+	/*
+	 * fg3.2: until both the read and write models have a base, ADIOS puts
+	 * everything into one FIFO (pre-stability). A model's base is only
+	 * learned from requests <= 4 KiB, so right after switching to ADIOS
+	 * under large writes (1 MiB dd) it could stay in that FIFO for long:
+	 * reads waited behind the writes, 100-500 ms on this tablet. Seed the
+	 * models on non-rotational devices and start in the normal mode.
+	 */
+	if (!ad->is_rotational) {
+		for (optype = 0; optype < ADIOS_OPTYPES; optype++)
+			if (default_seed_base[optype])
+				sideload_latency_model(&ad->latency_model[optype],
+						       default_seed_base[optype],
+						       default_seed_slope[optype]);
+		ad->models_stable = true;
+	} else {
+		ad->models_stable = false;
+	}
 
 	atomic_set(&ad->state, 0);
 
