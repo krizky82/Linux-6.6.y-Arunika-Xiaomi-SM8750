@@ -626,6 +626,9 @@ void free_task(struct task_struct *tsk)
 	cpufreq_task_times_exit(tsk);
 	release_user_cpus_ptr(tsk);
 	scs_release(tsk);
+#ifdef CONFIG_SCHED_BORE
+	sched_bore_free_cache(tsk);
+#endif
 
 	trace_android_vh_free_task(tsk);
 #ifndef CONFIG_THREAD_INFO_IN_TASK
@@ -1195,6 +1198,11 @@ static struct task_struct *dup_task_struct(struct task_struct *orig, int node)
 	err = arch_dup_task_struct(tsk, orig);
 	if (err)
 		goto free_tsk;
+
+#ifdef CONFIG_SCHED_BORE
+	/* The parent's burst cache pointer was copied; the child gets its own. */
+	tsk->se.burst_cache = NULL;
+#endif
 
 #if defined(CONFIG_SYSVIPC) && defined(CONFIG_ANDROID_KABI_RESERVE)
 	/* Do not let an unfinished child retain its parent's SysV IPC sidecar. */
@@ -2598,7 +2606,9 @@ __latent_entropy struct task_struct *copy_process(
 	if (retval)
 		goto bad_fork_cleanup_policy;
 #ifdef CONFIG_SCHED_BORE
-	sched_clone_bore(p, current, clone_flags);
+	retval = sched_bore_alloc_cache(p);
+	if (retval)
+		goto bad_fork_cleanup_policy;
 #endif // CONFIG_SCHED_BORE
 
 	retval = perf_event_init_task(p, clone_flags);
@@ -2752,6 +2762,11 @@ __latent_entropy struct task_struct *copy_process(
 
 	p->start_time = ktime_get_ns();
 	p->start_boottime = ktime_get_boottime_ns();
+
+#ifdef CONFIG_SCHED_BORE
+	if (likely(p->pid))
+		sched_clone_bore(p, current, clone_flags, p->start_time);
+#endif // CONFIG_SCHED_BORE
 
 	/*
 	 * Make it visible to the rest of the system, but dont wake it up yet.

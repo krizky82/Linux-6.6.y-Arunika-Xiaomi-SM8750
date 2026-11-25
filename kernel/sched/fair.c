@@ -105,7 +105,8 @@ unsigned int sysctl_sched_tunable_scaling = SCHED_TUNABLESCALING_LOG;
 #ifdef CONFIG_SCHED_BORE
 static const unsigned int nsecs_per_tick       = 1000000000ULL / HZ;
 unsigned int sysctl_sched_min_base_slice       = CONFIG_MIN_BASE_SLICE_NS;
-__read_mostly uint sysctl_sched_base_slice     = 1000000000ULL / HZ;
+/* code002 BORE-kABI: exported symbol - keep GKI's exact type for its CRC */
+unsigned int sysctl_sched_base_slice           = 1000000000ULL / HZ;
 #else // !CONFIG_SCHED_BORE
 unsigned int sysctl_sched_base_slice			= 700000ULL;
 static unsigned int normalized_sysctl_sched_base_slice	= 700000ULL;
@@ -13090,7 +13091,7 @@ static void switched_from_fair(struct rq *rq, struct task_struct *p)
 {
 #ifdef CONFIG_SCHED_BORE
 	p->se.burst.rel_deadline = 0;
-	init_task_bore(p);
+	reset_task_bore(p);
 #endif // CONFIG_SCHED_BORE
 	detach_task_cfs_rq(p);
 }

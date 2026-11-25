@@ -2624,10 +2624,9 @@ extern const_debug unsigned int sysctl_sched_migration_cost;
 
 #ifdef CONFIG_SCHED_BORE
 extern unsigned int sysctl_sched_min_base_slice;
-extern __read_mostly uint sysctl_sched_base_slice;
-#else // !CONFIG_SCHED_BORE
-extern unsigned int sysctl_sched_base_slice;
 #endif // CONFIG_SCHED_BORE
+/* code002 BORE-kABI: same spelling as GKI so genksyms keeps the official CRC */
+extern unsigned int sysctl_sched_base_slice;
 
 #ifdef CONFIG_SCHED_DEBUG
 extern int sysctl_resched_latency_warn_ms;

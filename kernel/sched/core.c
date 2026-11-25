@@ -10192,8 +10192,7 @@ void __init sched_init(void)
 #endif
 
 #ifdef CONFIG_SCHED_BORE
-	printk(KERN_INFO "BORE (Burst-Oriented Response Enhancer) CPU Scheduler modification 5.7.3 by Masahito Suzuki");
-	init_task_bore(&init_task);
+	sched_bore_init();
 #endif // CONFIG_SCHED_BORE
 
 	wait_bit_init();
