@@ -16,6 +16,18 @@ config MQ_IOSCHED_KYBER
 	  synchronous writes, it will self-tune queue depths to achieve that
 	  goal.
 
+config MQ_IOSCHED_ADIOS
+	tristate "Adaptive Deadline I/O scheduler"
+	default y
+	help
+	  The Adaptive Deadline I/O Scheduler (ADIOS) is a multi-queue I/O
+	  scheduler with learning-based adaptive latency control.
+
+	  Built in but never the default here: select it per device with
+	  "echo adios > /sys/block/<dev>/queue/scheduler".
+	  (Upstream defaults to m; a module output Kleaf does not expect
+	  would fail the GKI build, so this tree defaults to y.)
+
 config IOSCHED_BFQ
 	tristate "BFQ I/O scheduler"
 	select BLK_ICQ
