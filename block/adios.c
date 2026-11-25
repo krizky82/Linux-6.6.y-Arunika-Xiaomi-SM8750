@@ -30,7 +30,7 @@
 #include "blk-mq.h"
 #include "blk-mq-sched.h"
 
-#define ADIOS_VERSION "3.3.0+fg3"
+#define ADIOS_VERSION "3.3.0+fg3.1"
 
 /* Android / HyperOS I/O levels (StrelitziaApus, "+fg"):
  *
@@ -1214,9 +1214,13 @@ static void insert_request_post_stability(struct blk_mq_hw_ctx *hctx,
 		return;
 	}
 
-	/* fg3: the app on screen should not wait behind a filled batch */
+	/*
+	 * fg3: the app on screen should not wait behind a filled batch.
+	 * Reads are synchronous by nature (op_is_sync() is true for every
+	 * read) and usually do not carry REQ_SYNC, so test the op only.
+	 */
 	if (READ_ONCE(ad->fg_bypass) && rd->level <= 1 &&
-	    optype == ADIOS_READ && (rq->cmd_flags & REQ_SYNC)) {
+	    optype == ADIOS_READ) {
 		insert_to_fg_queue(ad, rq);
 		return;
 	}
