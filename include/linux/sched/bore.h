@@ -42,8 +42,12 @@ extern void sched_bore_free_cache(struct task_struct *p);
 
 extern void reset_task_bore(struct task_struct *p);
 extern void sched_bore_init(void);
+#endif // CONFIG_SCHED_BORE
 
+/*
+ * fair.c defines reweight_entity() non-static for BORE; declare it for
+ * BORE-off builds too, so it always has a prototype (-Wmissing-prototypes).
+ */
 extern void reweight_entity(
 	struct cfs_rq *cfs_rq, struct sched_entity *se, unsigned long weight);
-#endif // CONFIG_SCHED_BORE
 #endif // _LINUX_SCHED_BORE_H
