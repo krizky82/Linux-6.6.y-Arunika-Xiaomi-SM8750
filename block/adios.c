@@ -1001,6 +1001,13 @@ static inline const char *adios_css_name(struct cgroup_subsys_state *css) {
  * including levels a task inherits through binder, mutex, rwsem,
  * percpu-rwsem and futex. xr_qi is a module, so it is looked up at
  * runtime; on 6.6 symbol_get() only finds EXPORT_SYMBOL_GPL exports.
+ *
+ * Verified against the device's xr_qi.ko (piano, scmversion
+ * g34b7c5063ce7, from vendor_boot; "GPL v2"; exports in __ksymtab_gpl):
+ * its modversions CRCs match this prototype built with the include order
+ * of Xiaomi's drivers/mihw/include/sched.h (kernel/sched/sched.h first):
+ * get_qos_lvl 0x955d2d52, is_qos_task 0xb62c1536,
+ * get_proc_static_qos_lvl 0xaef42add. Re-check when xr_qi changes.
  */
 u32 get_qos_lvl(struct task_struct *task);	/* for symbol_get()'s typeof */
 #define ADIOS_XR_QOS_MASK	0xf
