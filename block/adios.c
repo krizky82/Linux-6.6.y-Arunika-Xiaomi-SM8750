@@ -30,7 +30,7 @@
 #include "blk-mq.h"
 #include "blk-mq-sched.h"
 
-#define ADIOS_VERSION "3.3.0+fg3.4"
+#define ADIOS_VERSION "3.3.0+fg4"
 
 /* Android / HyperOS I/O levels (StrelitziaApus, "+fg"):
  *
@@ -311,6 +311,14 @@ struct adios_data {
 
 	// fg3: last completion on the device (any CPU), 0 = queue went idle
 	atomic64_t last_completed_ns;
+
+	// fg4: HyperOS xr_qi QoS (incl. binder/lock inheritance)
+	u32 (*xr_get_qos)(struct task_struct *task);
+	spinlock_t xr_lock;
+	u8  xr_qi;			// sysfs switch
+	u32 xr_tries;
+	unsigned long xr_next_try;
+	atomic64_t xr_promoted;
 
 	struct rb_root_cached dl_tree[2];
 	spinlock_t lock;
@@ -983,10 +991,57 @@ static inline const char *adios_css_name(struct cgroup_subsys_state *css) {
 }
 
 /*
- * I/O level (0 = most urgent) of the current task, see "+fg" above.
- * Called in the submitting task's context.
+ * fg4: HyperOS QoS from Xiaomi's xr_qi vendor module. Interface from
+ * Xiaomi's GPL-2.0-or-later qos_inherit.h (MiCode Xiaomi_Kernel_OpenSource,
+ * darwin-w-oss, drivers/mihw/include/qos_inherit.h):
+ *
+ *   u32 get_qos_lvl(struct task_struct *task);
+ *
+ * returns a qos_union whose low 4 bits are QOS_LOW(0) .. QOS_CRITICAL(3),
+ * including levels a task inherits through binder, mutex, rwsem,
+ * percpu-rwsem and futex. xr_qi is a module, so it is looked up at
+ * runtime; on 6.6 symbol_get() only finds EXPORT_SYMBOL_GPL exports.
  */
-static u8 adios_current_level(struct adios_data *ad, unsigned short ioprio) {
+u32 get_qos_lvl(struct task_struct *task);	/* for symbol_get()'s typeof */
+#define ADIOS_XR_QOS_MASK	0xf
+#define ADIOS_XR_QOS_HIGH	2
+#define ADIOS_XR_QOS_CRITICAL	3
+#define ADIOS_XR_TRIES_MAX	30
+#define ADIOS_XR_RETRY		(10 * HZ)
+
+static u32 (*adios_xr_get_qos(struct adios_data *ad))(struct task_struct *) {
+	u32 (*fn)(struct task_struct *) = READ_ONCE(ad->xr_get_qos);
+	unsigned long flags;
+
+	if (likely(fn) || !READ_ONCE(ad->xr_qi))
+		return fn;
+	if (READ_ONCE(ad->xr_tries) >= ADIOS_XR_TRIES_MAX ||
+	    time_before(jiffies, READ_ONCE(ad->xr_next_try)))
+		return NULL;
+	if (!spin_trylock_irqsave(&ad->xr_lock, flags))
+		return NULL;
+	fn = ad->xr_get_qos;
+	if (!fn && ad->xr_tries < ADIOS_XR_TRIES_MAX &&
+	    !time_before(jiffies, ad->xr_next_try)) {
+		fn = symbol_get(get_qos_lvl);	/* holds a ref on xr_qi */
+		if (fn) {
+			WRITE_ONCE(ad->xr_get_qos, fn);
+			pr_info("adios: using xr_qi QoS (HyperOS QoS inheritance)\n");
+		} else {
+			WRITE_ONCE(ad->xr_tries, ad->xr_tries + 1);
+			WRITE_ONCE(ad->xr_next_try, jiffies + ADIOS_XR_RETRY);
+		}
+	}
+	spin_unlock_irqrestore(&ad->xr_lock, flags);
+	return fn;
+}
+
+/*
+ * I/O level (0 = most urgent) of the current task, see "+fg" above.
+ * Called in the submitting task's context. @stats: count promotions.
+ */
+static u8 adios_current_level(struct adios_data *ad, unsigned short ioprio,
+			      bool stats) {
 	const struct adios_level_map *m;
 	u16 class = IOPRIO_PRIO_CLASS(ioprio);
 	int level = ADIOS_LEVEL_DEFAULT, l;
@@ -1013,6 +1068,24 @@ static u8 adios_current_level(struct adios_data *ad, unsigned short ioprio) {
 		level = l;
 #endif
 	rcu_read_unlock();
+
+	/* fg4: HyperOS QoS, including what xr_qi inherited through binder,
+	 * mutex, rwsem and futex waits. Only ever raises the level. */
+	if (level > 0) {
+		u32 (*qos_fn)(struct task_struct *) = adios_xr_get_qos(ad);
+
+		if (qos_fn) {
+			u32 q = qos_fn(current) & ADIOS_XR_QOS_MASK;
+			int want = q >= ADIOS_XR_QOS_CRITICAL ? 0 :
+				   q == ADIOS_XR_QOS_HIGH ? 1 : level;
+
+			if (want < level) {
+				level = want;
+				if (stats)
+					atomic64_inc(&ad->xr_promoted);
+			}
+		}
+	}
 
 	/* binder hands the caller's scheduler priority to the serving thread */
 	if (level > 1 && task_nice(current) <= READ_ONCE(ad->inherit_nice))
@@ -1043,7 +1116,7 @@ static void adios_limit_depth(blk_opf_t opf, struct blk_mq_alloc_data *data) {
 	struct adios_data *ad = data->q->elevator->elevator_data;
 	const unsigned int nrr = data->q->nr_requests;
 	unsigned int depth = nrr;
-	u8 level = adios_current_level(ad, get_current_ioprio());
+	u8 level = adios_current_level(ad, get_current_ioprio(), false);
 	u8 pct = READ_ONCE(ad->level_depth_pct[level]);
 
 	if (pct < 100)
@@ -1328,7 +1401,7 @@ static void adios_prepare_request(struct request *rq) {
 	memset(rd, 0, sizeof(*rd));
 	rd->rq = rq;
 	/* runs in the submitting task's context */
-	rd->level = adios_current_level(ad, req_get_ioprio(rq));
+	rd->level = adios_current_level(ad, req_get_ioprio(rq), true);
 	atomic64_inc(&ad->level_rqs[rd->level]);
 	rq->elv.priv[0] = rd;
 }
@@ -1925,6 +1998,12 @@ static int adios_init_sched(struct request_queue *q, struct elevator_type *e) {
 	ad->fg_bypass_burst = default_fg_bypass_burst;
 	ad->fg_streak = 0;
 	ad->async_depth_pct = default_async_depth_pct;	/* before init_hctx */
+	ad->xr_get_qos = NULL;		/* looked up on first use */
+	spin_lock_init(&ad->xr_lock);
+	ad->xr_qi = 1;
+	ad->xr_tries = 0;
+	ad->xr_next_try = jiffies;
+	atomic64_set(&ad->xr_promoted, 0);
 	{
 		struct adios_level_map *m = adios_parse_level_map(default_level_map);
 
@@ -2019,6 +2098,8 @@ static void adios_exit_sched(struct elevator_queue *e) {
 	synchronize_rcu();
 
 	kfree(rcu_access_pointer(ad->level_map));
+	if (ad->xr_get_qos)
+		symbol_put(get_qos_lvl);	/* drop our ref on xr_qi */
 	free_percpu(ad->pcpu_completion);
 	kfree(ad->aggr_buckets);
 
@@ -2407,6 +2488,8 @@ static ssize_t adios_level_stats_show(struct elevator_queue *e, char *page) {
 			       atomic64_read(&ad->level_rqs[i]));
 	len += sprintf(page + len, "bypassed: %lld\n",
 		       atomic64_read(&ad->fg_bypassed));
+	len += sprintf(page + len, "xr_qi promoted: %lld\n",
+		       atomic64_read(&ad->xr_promoted));
 	return len;
 }
 
@@ -2417,6 +2500,7 @@ static ssize_t adios_level_stats_store(
 	for (int i = 0; i < ADIOS_LEVELS; i++)
 		atomic64_set(&ad->level_rqs[i], 0);
 	atomic64_set(&ad->fg_bypassed, 0);
+	atomic64_set(&ad->xr_promoted, 0);
 	return count;
 }
 
@@ -2471,6 +2555,44 @@ static ssize_t adios_async_depth_pct_store(
 	WRITE_ONCE(ad->async_depth,
 		   max_t(u32, 1, ad->queue->nr_requests * v / 100));
 	return count;
+}
+
+// fg4: use HyperOS xr_qi QoS (0/1). Turning it on retries the lookup.
+static ssize_t adios_xr_qi_show(struct elevator_queue *e, char *page) {
+	struct adios_data *ad = e->elevator_data;
+	return sprintf(page, "%u\n", READ_ONCE(ad->xr_qi));
+}
+
+static ssize_t adios_xr_qi_store(
+		struct elevator_queue *e, const char *page, size_t count) {
+	struct adios_data *ad = e->elevator_data;
+	unsigned long flags;
+	unsigned int v;
+
+	if (kstrtouint(page, 10, &v) || v > 1)
+		return -EINVAL;
+	spin_lock_irqsave(&ad->xr_lock, flags);
+	if (v && !ad->xr_get_qos) {
+		ad->xr_tries = 0;
+		ad->xr_next_try = jiffies;
+	}
+	WRITE_ONCE(ad->xr_qi, v);
+	spin_unlock_irqrestore(&ad->xr_lock, flags);
+	return count;
+}
+
+// fg4: state of the xr_qi link (read-only)
+static ssize_t adios_xr_qi_status_show(struct elevator_queue *e, char *page) {
+	struct adios_data *ad = e->elevator_data;
+
+	if (!READ_ONCE(ad->xr_qi))
+		return sprintf(page, "disabled\n");
+	if (READ_ONCE(ad->xr_get_qos))
+		return sprintf(page, "active\n");
+	if (READ_ONCE(ad->xr_tries) >= ADIOS_XR_TRIES_MAX)
+		return sprintf(page, "unavailable (xr_qi not loaded, or get_qos_lvl is not an EXPORT_SYMBOL_GPL)\n");
+	return sprintf(page, "searching (%u/%u)\n",
+		       READ_ONCE(ad->xr_tries), ADIOS_XR_TRIES_MAX);
 }
 
 // fg3.3: resulting tag limit for writes/async (read-only)
@@ -2565,6 +2687,8 @@ static struct elv_fs_entry adios_sched_attrs[] = {
 	AD_ATTR_RW(fg_bypass_burst),
 	AD_ATTR_RW(async_depth_pct),
 	AD_ATTR_RO(async_depth),
+	AD_ATTR_RW(xr_qi),
+	AD_ATTR_RO(xr_qi_status),
 
 	AD_ATTR_WO(reset_bq_stats),
 	AD_ATTR_WO(reset_lat_model),
