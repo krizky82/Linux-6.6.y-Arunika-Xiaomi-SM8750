@@ -20,13 +20,35 @@
 #include <linux/string.h>
 #include <linux/list_sort.h>
 #include <linux/rcupdate.h>
+#include <linux/cgroup.h>
+#include <linux/ioprio.h>
+#include <linux/kernfs.h>
 
 #include "elevator.h"
 #include "blk.h"
 #include "blk-mq.h"
 #include "blk-mq-sched.h"
 
-#define ADIOS_VERSION "3.3.0"
+#define ADIOS_VERSION "3.3.0+fg1"
+
+/* Foreground I/O priority (StrelitziaApus, "+fg"):
+ *
+ * Plain ADIOS ignores I/O priority: every synchronous request gets
+ * deadline = start time (FIFO), so the app on screen waits behind a
+ * background app's I/O that arrived a moment earlier.
+ *
+ * Here a request is marked foreground when it is submitted (in
+ * ->prepare_request(), i.e. in the submitting task's context) by:
+ * - a task in Android's "top-app" cpuset (the app on screen), or
+ * - a task using the real-time I/O class (IOPRIO_CLASS_RT).
+ * Kernel threads (writeback, kworkers) and IOPRIO_CLASS_IDLE are never
+ * foreground.
+ *
+ * A foreground request's deadline is moved fg_boost earlier (default 4ms,
+ * sysfs fg_boost_us, 0 = off). It therefore overtakes background requests
+ * that arrived at most fg_boost before it. Background I/O cannot starve:
+ * its extra wait is bounded by fg_boost.
+ */
 
 /* Request Types:
  *
@@ -94,6 +116,11 @@ static u8  default_bq_refill_below_ratio = 20;
 static u64 default_lat_model_latency_limit = 500 * NSEC_PER_MSEC;
 // Batch ordering strategy
 static u64 default_batch_order = 0;
+// Foreground boost: how much earlier a foreground request's deadline is
+static u64 default_fg_boost = 4 * NSEC_PER_MSEC;
+#define ADIOS_FG_BOOST_MAX (100 * NSEC_PER_MSEC)
+// Android cpuset holding the app on screen
+#define ADIOS_FG_CPUSET "top-app"
 
 /* Compliance Flags:
  * 0x1: Async requests will not be reordered based on the predicted latency
@@ -280,6 +307,11 @@ struct adios_data {
 	mempool_t *rq_data_pool;
 	struct kmem_cache *dl_group_pool;
 
+	// Foreground I/O priority
+	u64 fg_boost;
+	atomic64_t fg_rqs;
+	atomic64_t all_rqs;
+
 	struct request_queue *queue;
 };
 
@@ -300,6 +332,7 @@ struct adios_rq_data {
 	u64 pred_lat;
 	u32 block_size;
 	bool managed;
+	bool fg;	// submitted by the foreground app (see "+fg" above)
 } __attribute__((aligned(64)));
 
 static const int adios_prio_to_wmult[40] = {
@@ -738,6 +771,14 @@ static void add_to_dl_tree(
 			rd->deadline += rd->pred_lat;
 	}
 
+	/* Foreground boost: overtake background requests that arrived at
+	 * most fg_boost earlier; bounded, so background cannot starve. */
+	if (rd->fg) {
+		u64 boost = READ_ONCE(ad->fg_boost);
+
+		rd->deadline -= min(boost, rd->deadline);
+	}
+
 	// Now quantize the deadline (-> dlg->deadline == RB-Tree key)
 	deadline = rd->deadline & ~((1ULL << ADIOS_QUANTUM_SHIFT) - 1);
 
@@ -1000,6 +1041,39 @@ static void adios_insert_requests(struct blk_mq_hw_ctx *hctx,
 	blk_mq_free_requests(&free);
 }
 
+// Is @p in Android's foreground ("top-app") cpuset?
+static bool adios_task_in_fg_cpuset(struct task_struct *p) {
+	bool fg = false;
+#ifdef CONFIG_CPUSETS
+	struct cgroup_subsys_state *css;
+
+	rcu_read_lock();
+	css = task_css(p, cpuset_cgrp_id);
+	/* Android creates its cpuset groups at boot and never renames them */
+	if (css && css->cgroup && css->cgroup->kn && css->cgroup->kn->name)
+		fg = !strcmp(css->cgroup->kn->name, ADIOS_FG_CPUSET);
+	rcu_read_unlock();
+#endif
+	return fg;
+}
+
+/*
+ * Classify @rq as foreground. Called from ->prepare_request(), which runs
+ * in the context of the task submitting the I/O.
+ */
+static bool adios_rq_is_foreground(struct adios_data *ad, struct request *rq) {
+	u16 class = IOPRIO_PRIO_CLASS(req_get_ioprio(rq));
+
+	if (!READ_ONCE(ad->fg_boost) || class == IOPRIO_CLASS_IDLE)
+		return false;
+	if (class == IOPRIO_CLASS_RT)
+		return true;
+	/* writeback, kworkers etc. act on behalf of everyone: background */
+	if (current->flags & PF_KTHREAD)
+		return false;
+	return adios_task_in_fg_cpuset(current);
+}
+
 // Prepare a request before it is inserted into the scheduler
 static void adios_prepare_request(struct request *rq) {
 	struct adios_data *ad = rq->q->elevator->elevator_data;
@@ -1008,6 +1082,10 @@ static void adios_prepare_request(struct request *rq) {
 	rd = mempool_alloc(ad->rq_data_pool, GFP_ATOMIC);
 	memset(rd, 0, sizeof(*rd));
 	rd->rq = rq;
+	rd->fg = adios_rq_is_foreground(ad, rq);
+	atomic64_inc(&ad->all_rqs);
+	if (rd->fg)
+		atomic64_inc(&ad->fg_rqs);
 	rq->elv.priv[0] = rd;
 }
 
@@ -1522,6 +1600,9 @@ static int adios_init_sched(struct request_queue *q, struct elevator_type *e) {
 		default_global_latency_window_rotational:
 		default_global_latency_window;
 	ad->bq_refill_below_ratio = default_bq_refill_below_ratio;
+	ad->fg_boost = default_fg_boost;
+	atomic64_set(&ad->fg_rqs, 0);
+	atomic64_set(&ad->all_rqs, 0);
 	ad->lat_model_latency_limit = default_lat_model_latency_limit;
 	ad->batch_order = default_batch_order;
 	ad->compliance_flags = default_compliance_flags;
@@ -1863,6 +1944,44 @@ static ssize_t adios_version_show(struct elevator_queue *e, char *page) {
 	return sprintf(page, "%s\n", ADIOS_VERSION);
 }
 
+// Foreground boost in microseconds (0 = off)
+static ssize_t adios_fg_boost_us_show(struct elevator_queue *e, char *page) {
+	struct adios_data *ad = e->elevator_data;
+	return sprintf(page, "%llu\n", READ_ONCE(ad->fg_boost) / NSEC_PER_USEC);
+}
+
+static ssize_t adios_fg_boost_us_store(
+		struct elevator_queue *e, const char *page, size_t count) {
+	struct adios_data *ad = e->elevator_data;
+	unsigned long us;
+	int ret;
+
+	ret = kstrtoul(page, 10, &us);
+	if (ret)
+		return ret;
+	if ((u64)us * NSEC_PER_USEC > ADIOS_FG_BOOST_MAX)
+		return -EINVAL;
+	WRITE_ONCE(ad->fg_boost, (u64)us * NSEC_PER_USEC);
+	return count;
+}
+
+// Requests classified as foreground / all requests (write anything: reset)
+static ssize_t adios_fg_stats_show(struct elevator_queue *e, char *page) {
+	struct adios_data *ad = e->elevator_data;
+	s64 fg = atomic64_read(&ad->fg_rqs), all = atomic64_read(&ad->all_rqs);
+
+	return sprintf(page, "foreground: %lld\ntotal     : %lld\n", fg, all);
+}
+
+static ssize_t adios_fg_stats_store(
+		struct elevator_queue *e, const char *page, size_t count) {
+	struct adios_data *ad = e->elevator_data;
+
+	atomic64_set(&ad->fg_rqs, 0);
+	atomic64_set(&ad->all_rqs, 0);
+	return count;
+}
+
 // Define sysfs attributes for dynamic thresholds
 #define SHRINK_THRESHOLD_ATTR_RW(name, model_field, min_value, max_value) \
 static ssize_t adios_shrink_##name##_store( \
@@ -1934,6 +2053,9 @@ static struct elv_fs_entry adios_sched_attrs[] = {
 	AD_ATTR_RW(shrink_resist),
 
 	AD_ATTR_RW(read_priority),
+
+	AD_ATTR_RW(fg_boost_us),
+	AD_ATTR_RW(fg_stats),
 
 	AD_ATTR_WO(reset_bq_stats),
 	AD_ATTR_WO(reset_lat_model),
