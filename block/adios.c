@@ -30,7 +30,7 @@
 #include "blk-mq.h"
 #include "blk-mq-sched.h"
 
-#define ADIOS_VERSION "3.3.0+fg2"
+#define ADIOS_VERSION "3.3.0+fg3"
 
 /* Android / HyperOS I/O levels (StrelitziaApus, "+fg"):
  *
@@ -56,6 +56,15 @@
  *   (positive). Bounded shifts: no level can starve another.
  * - level_depth_pct caps the share of scheduler tags a level may hold,
  *   so low levels cannot fill the device queue (cpq: 100,100,100,75,50).
+ *
+ * fg3 fixes:
+ * - latency model: service time is measured from the last completion on
+ *   the device, not per CPU (multi-queue UFS spreads completion IRQs over
+ *   several CPUs, which made upstream's per-CPU gaps ~5x too long);
+ * - merges refresh the grown request's size and predicted latency;
+ * - bio merging takes the lock instead of giving up when it is busy;
+ * - level 0-1 synchronous reads skip the batch queues (fg_bypass), at
+ *   most fg_bypass_burst in a row before one batch request is dispatched.
  */
 
 /* Request Types:
@@ -136,6 +145,11 @@ static const s32 default_level_shift_us[ADIOS_LEVELS] =
 static const u8 default_level_depth_pct[ADIOS_LEVELS] =
 	{ 100, 100, 100, 75, 50 };
 static const int default_inherit_nice = -4;
+// fg3: urgent (level 0-1) sync reads skip the batch queues ...
+static const u8  default_fg_bypass = 1;
+// ... but at most this many in a row before one batch request goes
+static const u32 default_fg_bypass_burst = 8;
+#define ADIOS_FG_BYPASS_BURST_MAX 1024
 // cpuset (Android) and blkio (HyperOS) group names -> level
 static const char default_level_map[] =
 	"top-app:0 foreground_window:0 audio-app:0 camera-daemon:0 vip:0 "
@@ -266,7 +280,7 @@ struct latency_model {
 };
 
 struct adios_pcpu_completion {
-	u64      last_completed_time;
+	/* fg3: last completion time moved to adios_data->last_completed_ns */
 	sector_t last_completed_pos;
 };
 
@@ -283,6 +297,17 @@ union adios_in_flight_rqs {
 struct adios_data {
 	spinlock_t pq_lock;
 	struct list_head prio_queue[2];
+
+	// fg3: urgent synchronous reads bypassing the batch queues
+	struct list_head fg_queue;		// protected by pq_lock
+	atomic_t fg_queued;
+	u32 fg_streak;		// bypasses in a row; approximate under races
+	u8  fg_bypass;
+	u32 fg_bypass_burst;
+	atomic64_t fg_bypassed;
+
+	// fg3: last completion on the device (any CPU), 0 = queue went idle
+	atomic64_t last_completed_ns;
 
 	struct rb_root_cached dl_tree[2];
 	spinlock_t lock;
@@ -1039,6 +1064,23 @@ static void adios_depth_updated(struct blk_mq_hw_ctx *hctx) {
 	sbitmap_queue_min_shallow_depth(&tags->bitmap_tags, 1);
 }
 
+/*
+ * fg3: a merge grows @rq, so refresh its size and predicted latency.
+ * Upstream kept the insert-time values, feeding the latency model wrong
+ * sizes and under-predicting merged requests. Safe here: merges only hit
+ * requests still in the deadline tree, before they count as in flight.
+ */
+static void adios_refresh_rq_size(struct adios_data *ad, struct request *rq) {
+	struct adios_rq_data *rd = get_rq_data(rq);
+	u8 optype = adios_optype(rq);
+
+	rd->block_size = blk_rq_bytes(rq);
+	rd->pred_lat =
+		latency_model_predict(&ad->latency_model[optype], rd->block_size);
+	if (unlikely(rd->pred_lat > ad->lat_model_latency_limit))
+		rd->pred_lat = ad->lat_model_latency_limit;
+}
+
 // Handle request merging after a merge operation
 static void adios_request_merged(struct request_queue *q, struct request *req,
 				  enum elv_merge type) {
@@ -1047,6 +1089,7 @@ static void adios_request_merged(struct request_queue *q, struct request *req,
 
 	// Reposition request in the deadline-sorted tree
 	del_from_dl_tree(ad, dl_idx, req);
+	adios_refresh_rq_size(ad, req);
 	add_to_dl_tree(ad, dl_idx, req);
 }
 
@@ -1054,11 +1097,23 @@ static void adios_request_merged(struct request_queue *q, struct request *req,
 static void adios_merged_requests(struct request_queue *q, struct request *req,
 				   struct request *next) {
 	struct adios_data *ad = q->elevator->elevator_data;
+	struct adios_rq_data *rd = get_rq_data(req);
 
 	lockdep_assert_held(&ad->lock);
 
 	// kill knowledge of next, this one is a goner
 	remove_request(ad, next);
+
+	/* @req absorbed @next: refresh its size and deadline position. Only
+	 * while it is in the deadline tree; once batched it counts as in
+	 * flight and completion must subtract the pred_lat it was added with. */
+	if (rd->dl_group) {
+		bool dl_idx = adios_optype_not_read(req);
+
+		del_from_dl_tree(ad, dl_idx, req);
+		adios_refresh_rq_size(ad, req);
+		add_to_dl_tree(ad, dl_idx, req);
+	}
 }
 
 // Try to merge a bio into an existing rq before associating it with an rq
@@ -1069,8 +1124,9 @@ static bool adios_bio_merge(struct request_queue *q, struct bio *bio,
 	struct request *free = NULL;
 	bool ret;
 
-	if (!spin_trylock_irqsave(&ad->lock, flags))
-		return false;
+	/* fg3: wait for the lock like mq-deadline; a trylock dropped merges
+	 * under contention and turned them into extra small requests */
+	spin_lock_irqsave(&ad->lock, flags);
 
 	ret = blk_mq_sched_try_merge(q, bio, nr_segs, &free);
 	spin_unlock_irqrestore(&ad->lock, flags);
@@ -1117,6 +1173,26 @@ static void insert_to_prio_queue(struct adios_data *ad,
 	}
 }
 
+/*
+ * fg3: queue an urgent synchronous read (level 0-1) for immediate dispatch,
+ * skipping the batch queues. The cap in adios_dispatch_request() keeps
+ * background I/O moving.
+ */
+static void insert_to_fg_queue(struct adios_data *ad, struct request *rq) {
+	struct adios_rq_data *rd = get_rq_data(rq);
+	union adios_in_flight_rqs ifr = {
+		.count          = 1,
+		.total_pred_lat = rd->pred_lat,
+	};
+
+	atomic64_add(ifr.scalar, &ad->in_flight_rqs.atomic);
+	scoped_guard(spinlock_irqsave, &ad->pq_lock) {
+		list_add_tail(&rq->queuelist, &ad->fg_queue);
+		atomic_inc(&ad->fg_queued);
+	}
+	atomic64_inc(&ad->fg_bypassed);
+}
+
 // Insert a request into the scheduler (after Read & Write models stabilized)
 static void insert_request_post_stability(struct blk_mq_hw_ctx *hctx,
 		struct request *rq, blk_insert_t insert_flags, struct list_head *free) {
@@ -1135,6 +1211,13 @@ static void insert_request_post_stability(struct blk_mq_hw_ctx *hctx,
 	/* Tier-0: BLK_MQ_INSERT_AT_HEAD Requests */
 	if (insert_flags & BLK_MQ_INSERT_AT_HEAD) {
 		insert_to_prio_queue(ad, rq, 0);
+		return;
+	}
+
+	/* fg3: the app on screen should not wait behind a filled batch */
+	if (READ_ONCE(ad->fg_bypass) && rd->level <= 1 &&
+	    optype == ADIOS_READ && (rq->cmd_flags & REQ_SYNC)) {
+		insert_to_fg_queue(ad, rq);
 		return;
 	}
 
@@ -1490,6 +1573,24 @@ static struct request *dispatch_from_pq(struct adios_data *ad) {
 }
 
 
+// fg3: take the oldest urgent read, if any
+static struct request *dispatch_from_fg(struct adios_data *ad) {
+	struct request *rq = NULL;
+
+	if (!atomic_read(&ad->fg_queued))
+		return NULL;
+
+	scoped_guard(spinlock_irqsave, &ad->pq_lock) {
+		rq = list_first_entry_or_null(&ad->fg_queue,
+					      struct request, queuelist);
+		if (rq) {
+			list_del_init(&rq->queuelist);
+			atomic_dec(&ad->fg_queued);
+		}
+	}
+	return rq;
+}
+
 // Dispatch a request to the hardware queue
 static struct request *adios_dispatch_request(struct blk_mq_hw_ctx *hctx) {
 	struct adios_data *ad = hctx->queue->elevator->elevator_data;
@@ -1499,7 +1600,28 @@ static struct request *adios_dispatch_request(struct blk_mq_hw_ctx *hctx) {
 	if (rq)
 		goto found;
 
+	/*
+	 * fg3: urgent reads go first, but after fg_bypass_burst of them in a
+	 * row one batch request is dispatched, so background I/O cannot
+	 * starve. (fg_streak is updated without a lock: concurrent dispatch
+	 * can make the cap approximate, never unbounded.)
+	 */
+	if (READ_ONCE(ad->fg_streak) < READ_ONCE(ad->fg_bypass_burst)) {
+		rq = dispatch_from_fg(ad);
+		if (rq) {
+			WRITE_ONCE(ad->fg_streak, READ_ONCE(ad->fg_streak) + 1);
+			goto found;
+		}
+	}
+
 	rq = dispatch_from_bq(ad);
+	if (rq) {
+		WRITE_ONCE(ad->fg_streak, 0);
+		goto found;
+	}
+
+	// Nothing batched: urgent reads need no cap
+	rq = dispatch_from_fg(ad);
 	if (rq)
 		goto found;
 
@@ -1551,8 +1673,15 @@ static void adios_completed_request(struct request *rq, u64 now) {
 		return;
 	}
 
-	u64 lct = pc->last_completed_time ?: rq->io_start_time_ns;
-	pc->last_completed_time = (ifr.count) ? now : 0;
+	/*
+	 * fg3: service time = now - max(start, last completion on the device).
+	 * Upstream tracks the last completion per CPU, which assumes one CPU
+	 * sees all completions of the in-flight requests. Multi-queue UFS
+	 * spreads completion IRQs over several CPUs (4 on SM8750), so per-CPU
+	 * gaps overestimated latency ~5x (517 us modeled vs 91 us measured).
+	 */
+	u64 prev = atomic64_xchg(&ad->last_completed_ns, ifr.count ? now : 0);
+	u64 lct = max(rq->io_start_time_ns, prev);
 
 	if (!rq->io_start_time_ns || !rd->block_size || unlikely(now < lct)) {
 		local_irq_restore(flags);
@@ -1600,7 +1729,7 @@ static void adios_finish_request(struct request *rq) {
 static bool adios_has_work(struct blk_mq_hw_ctx *hctx) {
 	struct adios_data *ad = hctx->queue->elevator->elevator_data;
 
-	return atomic_read(&ad->state) != 0;
+	return atomic_read(&ad->state) != 0 || atomic_read(&ad->fg_queued);
 }
 
 // Initialize the scheduler-specific data for a hardware queue
@@ -1655,6 +1784,10 @@ static int adios_init_sched(struct request_queue *q, struct elevator_type *e) {
 
 	for (int i = 0; i < ADIOS_PQ_LEVELS; i++)
 		INIT_LIST_HEAD(&ad->prio_queue[i]);
+	INIT_LIST_HEAD(&ad->fg_queue);
+	atomic_set(&ad->fg_queued, 0);
+	atomic64_set(&ad->fg_bypassed, 0);
+	atomic64_set(&ad->last_completed_ns, 0);
 
 	for (u8 i = 0; i < ADIOS_DL_TYPES; i++) {
 		ad->dl_tree[i] = RB_ROOT_CACHED;
@@ -1729,6 +1862,9 @@ static int adios_init_sched(struct request_queue *q, struct elevator_type *e) {
 		atomic64_set(&ad->level_rqs[i], 0);
 	}
 	ad->inherit_nice = default_inherit_nice;
+	ad->fg_bypass = default_fg_bypass;
+	ad->fg_bypass_burst = default_fg_bypass_burst;
+	ad->fg_streak = 0;
 	{
 		struct adios_level_map *m = adios_parse_level_map(default_level_map);
 
@@ -1790,6 +1926,7 @@ static void adios_exit_sched(struct elevator_queue *e) {
 
 	for (int i = 0; i < 2; i++)
 		WARN_ON_ONCE(!list_empty(&ad->prio_queue[i]));
+	WARN_ON_ONCE(!list_empty(&ad->fg_queue));
 
 	for (u8 i = 0; i < ADIOS_OPTYPES; i++) {
 		struct latency_model *model = &ad->latency_model[i];
@@ -2189,6 +2326,8 @@ static ssize_t adios_level_stats_show(struct elevator_queue *e, char *page) {
 	for (int i = 0; i < ADIOS_LEVELS; i++)
 		len += sprintf(page + len, "level %d: %lld\n", i,
 			       atomic64_read(&ad->level_rqs[i]));
+	len += sprintf(page + len, "bypassed: %lld\n",
+		       atomic64_read(&ad->fg_bypassed));
 	return len;
 }
 
@@ -2198,6 +2337,41 @@ static ssize_t adios_level_stats_store(
 
 	for (int i = 0; i < ADIOS_LEVELS; i++)
 		atomic64_set(&ad->level_rqs[i], 0);
+	atomic64_set(&ad->fg_bypassed, 0);
+	return count;
+}
+
+// fg3: let level 0-1 sync reads skip the batch queues (0/1)
+static ssize_t adios_fg_bypass_show(struct elevator_queue *e, char *page) {
+	struct adios_data *ad = e->elevator_data;
+	return sprintf(page, "%u\n", READ_ONCE(ad->fg_bypass));
+}
+
+static ssize_t adios_fg_bypass_store(
+		struct elevator_queue *e, const char *page, size_t count) {
+	struct adios_data *ad = e->elevator_data;
+	unsigned int v;
+
+	if (kstrtouint(page, 10, &v) || v > 1)
+		return -EINVAL;
+	WRITE_ONCE(ad->fg_bypass, v);
+	return count;
+}
+
+// fg3: bypassed reads in a row before one batch request must go (1..1024)
+static ssize_t adios_fg_bypass_burst_show(struct elevator_queue *e, char *page) {
+	struct adios_data *ad = e->elevator_data;
+	return sprintf(page, "%u\n", READ_ONCE(ad->fg_bypass_burst));
+}
+
+static ssize_t adios_fg_bypass_burst_store(
+		struct elevator_queue *e, const char *page, size_t count) {
+	struct adios_data *ad = e->elevator_data;
+	unsigned int v;
+
+	if (kstrtouint(page, 10, &v) || v < 1 || v > ADIOS_FG_BYPASS_BURST_MAX)
+		return -EINVAL;
+	WRITE_ONCE(ad->fg_bypass_burst, v);
 	return count;
 }
 
@@ -2278,6 +2452,8 @@ static struct elv_fs_entry adios_sched_attrs[] = {
 	AD_ATTR_RW(level_depth_pct),
 	AD_ATTR_RW(inherit_nice),
 	AD_ATTR_RW(level_stats),
+	AD_ATTR_RW(fg_bypass),
+	AD_ATTR_RW(fg_bypass_burst),
 
 	AD_ATTR_WO(reset_bq_stats),
 	AD_ATTR_WO(reset_lat_model),
