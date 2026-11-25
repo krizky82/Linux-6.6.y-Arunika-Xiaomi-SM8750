@@ -30,7 +30,7 @@
 #include "blk-mq.h"
 #include "blk-mq-sched.h"
 
-#define ADIOS_VERSION "3.3.0+fg3.3"
+#define ADIOS_VERSION "3.3.0+fg3.4"
 
 /* Android / HyperOS I/O levels (StrelitziaApus, "+fg"):
  *
@@ -1048,8 +1048,12 @@ static void adios_limit_depth(blk_opf_t opf, struct blk_mq_alloc_data *data) {
 
 	if (pct < 100)
 		depth = max(1U, nrr * pct / 100);
+	/* fg3.4: derive the write/async limit from the current nr_requests;
+	 * 6.6 calls ->depth_updated() before storing a new nr_requests, so a
+	 * cached value can be based on the old one */
 	if (!(op_is_sync(opf) && !op_is_write(opf)))
-		depth = min(depth, ad->async_depth);
+		depth = min(depth, max(1U, nrr *
+				READ_ONCE(ad->async_depth_pct) / 100));
 
 	if (depth < nrr)
 		data->shallow_depth = adios_word_depth(data->hctx, depth);
@@ -1268,6 +1272,23 @@ static void insert_request_pre_stability(struct blk_mq_hw_ctx *hctx,
 		ad->models_stable = true;
 }
 
+/*
+ * fg3.4: a request requeued before the driver prepared it (no
+ * RQF_DONTPREP) comes back through ->insert_requests(). It is still
+ * accounted as in flight from its first insert and its completion will
+ * subtract that once, so do not account it again (upstream did, leaking
+ * in-flight count and predicted latency). Retry it first, as tier 0.
+ */
+static void reinsert_requeued(struct adios_data *ad, struct request *rq) {
+	scoped_guard(spinlock_irqsave, &ad->pq_lock) {
+		bool was_empty = list_empty(&ad->prio_queue[0]);
+
+		list_add(&rq->queuelist, &ad->prio_queue[0]);
+		if (was_empty)
+			set_adios_state(ad, ADIOS_STATE_PQ, 0, true);
+	}
+}
+
 // Insert multiple requests into the scheduler
 static void adios_insert_requests(struct blk_mq_hw_ctx *hctx,
 				   struct list_head *list,
@@ -1287,7 +1308,9 @@ static void adios_insert_requests(struct blk_mq_hw_ctx *hctx,
 		}
 		rq = list_first_entry(list, struct request, queuelist);
 		list_del_init(&rq->queuelist);
-		if (likely(ad->models_stable))
+		if (unlikely(get_rq_data(rq)->managed))
+			reinsert_requeued(ad, rq);
+		else if (likely(ad->models_stable))
 			insert_request_post_stability(hctx, rq, insert_flags, &free);
 		else
 			insert_request_pre_stability(hctx, rq, insert_flags, &free);
@@ -1573,7 +1596,9 @@ static struct request *dispatch_from_pq(struct adios_data *ad) {
 
 	guard(spinlock_irqsave)(&ad->pq_lock);
 	u32 pq_state = eval_adios_state(ad, ADIOS_STATE_PQ);
-	u8  pq_idx = pq_state >> 1;
+	/* fg3.4: tier 0 (queue 0) first; upstream's "pq_state >> 1" picked
+	 * queue 1 whenever both had requests */
+	u8  pq_idx = !(pq_state & 0x1);
 	struct list_head *q = &ad->prio_queue[pq_idx];
 
 	if (unlikely(list_empty(q))) return NULL;
@@ -2317,8 +2342,10 @@ static ssize_t adios_level_shift_us_store(
 	if (sscanf(page, "%d,%d,%d,%d,%d", &v[0], &v[1], &v[2], &v[3], &v[4])
 			!= ADIOS_LEVELS)
 		return -EINVAL;
+	/* fg3.4: compare the range directly; abs(INT_MIN) is undefined */
 	for (int i = 0; i < ADIOS_LEVELS; i++)
-		if (abs(v[i]) > ADIOS_LEVEL_SHIFT_MAX_US)
+		if (v[i] < -ADIOS_LEVEL_SHIFT_MAX_US ||
+		    v[i] > ADIOS_LEVEL_SHIFT_MAX_US)
 			return -EINVAL;
 	for (int i = 0; i < ADIOS_LEVELS; i++)
 		WRITE_ONCE(ad->level_shift[i], (s64)v[i] * NSEC_PER_USEC);
@@ -2449,8 +2476,12 @@ static ssize_t adios_async_depth_pct_store(
 // fg3.3: resulting tag limit for writes/async (read-only)
 static ssize_t adios_async_depth_show(struct elevator_queue *e, char *page) {
 	struct adios_data *ad = e->elevator_data;
-	return sprintf(page, "%u of %lu\n", READ_ONCE(ad->async_depth),
-		       ad->queue->nr_requests);
+	unsigned long nrr = ad->queue->nr_requests;
+
+	/* same formula as adios_limit_depth() uses */
+	return sprintf(page, "%lu of %lu\n",
+		       max_t(unsigned long, 1,
+			     nrr * READ_ONCE(ad->async_depth_pct) / 100), nrr);
 }
 
 // Define sysfs attributes for dynamic thresholds
