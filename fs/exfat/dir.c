@@ -350,8 +350,19 @@ int exfat_calc_num_entries(struct exfat_uni_name *p_uniname)
 	return ES_ENTRY_NUM(len);
 }
 
+#ifdef CONFIG_RUST
+/* Entry classification and entry-set order checks, in exfat_rust.rs. */
+extern unsigned int rust_exfat_get_entry_type(u8 type, u16 attr);
+extern bool rust_exfat_validate_entry(unsigned int type, unsigned int *mode);
+#endif
+
 unsigned int exfat_get_entry_type(struct exfat_dentry *ep)
 {
+#ifdef CONFIG_RUST
+	/* attr is only looked at for EXFAT_FILE; the dentry is always 32 bytes */
+	return rust_exfat_get_entry_type(ep->type,
+					 le16_to_cpu(ep->dentry.file.attr));
+#else
 	if (ep->type == EXFAT_UNUSED)
 		return TYPE_UNUSED;
 	if (IS_EXFAT_DELETED(ep->type))
@@ -397,6 +408,7 @@ unsigned int exfat_get_entry_type(struct exfat_dentry *ep)
 		return TYPE_VENDOR_ALLOC;
 
 	return TYPE_BENIGN_SEC;
+#endif
 }
 
 static void exfat_set_entry_type(struct exfat_dentry *ep, unsigned int type)
@@ -746,6 +758,13 @@ enum exfat_validate_dentry_mode {
 static bool exfat_validate_entry(unsigned int type,
 		enum exfat_validate_dentry_mode *mode)
 {
+#ifdef CONFIG_RUST
+	unsigned int m = *mode;
+	bool ok = rust_exfat_validate_entry(type, &m);
+
+	*mode = m;
+	return ok;
+#else
 	if (type == TYPE_UNUSED || type == TYPE_DELETED)
 		return false;
 
@@ -776,6 +795,7 @@ static bool exfat_validate_entry(unsigned int type,
 	}
 
 	return true;
+#endif
 }
 
 struct exfat_dentry *exfat_get_dentry_cached(

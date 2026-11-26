@@ -24,10 +24,28 @@ MODULE_ALIAS("ipt_multiport");
 MODULE_ALIAS("ip6t_multiport");
 
 /* Returns 1 if the port is matched by the test, 0 otherwise. */
+/* The rule checks and the port match run in xt_multiport_rust.rs. */
+#if defined(CONFIG_RUST) && IS_BUILTIN(CONFIG_NETFILTER_XT_MATCH_MULTIPORT)
+#define XT_MULTIPORT_RUST
+extern int rust_multiport_check(u16 proto, u8 invflags,
+				const struct xt_multiport_v1 *info);
+extern bool rust_multiport_ports_match(const struct xt_multiport_v1 *info,
+				       u16 src, u16 dst);
+
+/* xt_multiport_rust.rs mirrors this layout. */
+static_assert(sizeof(struct xt_multiport_v1) == 48);
+static_assert(offsetof(struct xt_multiport_v1, ports) == 2);
+static_assert(offsetof(struct xt_multiport_v1, pflags) == 32);
+static_assert(offsetof(struct xt_multiport_v1, invert) == 47);
+#endif
+
 static inline bool
 ports_match_v1(const struct xt_multiport_v1 *minfo,
 	       u_int16_t src, u_int16_t dst)
 {
+#ifdef XT_MULTIPORT_RUST
+	return rust_multiport_ports_match(minfo, src, dst);
+#else
 	unsigned int i;
 	u_int16_t s, e;
 
@@ -80,6 +98,7 @@ ports_match_v1(const struct xt_multiport_v1 *minfo,
 	}
 
 	return minfo->invert;
+#endif
 }
 
 static bool
@@ -105,6 +124,7 @@ multiport_mt(const struct sk_buff *skb, struct xt_action_param *par)
 	return ports_match_v1(multiinfo, ntohs(pptr[0]), ntohs(pptr[1]));
 }
 
+#ifndef XT_MULTIPORT_RUST
 static bool
 multiport_valid_ranges(const struct xt_multiport_v1 *multiinfo)
 {
@@ -143,16 +163,21 @@ check(u_int16_t proto,
 		    || match_flags == XT_MULTIPORT_EITHER)
 		&& count <= XT_MULTI_PORTS;
 }
+#endif
 
 static int multiport_mt_check(const struct xt_mtchk_param *par)
 {
 	const struct ipt_ip *ip = par->entryinfo;
 	const struct xt_multiport_v1 *multiinfo = par->matchinfo;
 
+#ifdef XT_MULTIPORT_RUST
+	return rust_multiport_check(ip->proto, ip->invflags, multiinfo);
+#else
 	if (!check(ip->proto, ip->invflags, multiinfo->flags, multiinfo->count))
 		return -EINVAL;
 
 	return multiport_valid_ranges(multiinfo) ? 0 : -EINVAL;
+#endif
 }
 
 static int multiport_mt6_check(const struct xt_mtchk_param *par)
@@ -160,10 +185,14 @@ static int multiport_mt6_check(const struct xt_mtchk_param *par)
 	const struct ip6t_ip6 *ip = par->entryinfo;
 	const struct xt_multiport_v1 *multiinfo = par->matchinfo;
 
+#ifdef XT_MULTIPORT_RUST
+	return rust_multiport_check(ip->proto, ip->invflags, multiinfo);
+#else
 	if (!check(ip->proto, ip->invflags, multiinfo->flags, multiinfo->count))
 		return -EINVAL;
 
 	return multiport_valid_ranges(multiinfo) ? 0 : -EINVAL;
+#endif
 }
 
 static struct xt_match multiport_mt_reg[] __read_mostly = {

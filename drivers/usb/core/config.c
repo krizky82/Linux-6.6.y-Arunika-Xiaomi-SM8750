@@ -24,9 +24,18 @@ static inline const char *plural(int n)
 	return (n == 1 ? "" : "s");
 }
 
+#ifdef CONFIG_RUST
+/* Descriptor search, in config_rust.rs. */
+extern int rust_usb_find_next_descriptor(const unsigned char *buffer, int size,
+					 int dt1, int dt2, int *num_skipped);
+#endif
+
 static int find_next_descriptor(unsigned char *buffer, int size,
     int dt1, int dt2, int *num_skipped)
 {
+#ifdef CONFIG_RUST
+	return rust_usb_find_next_descriptor(buffer, size, dt1, dt2, num_skipped);
+#else
 	struct usb_descriptor_header *h;
 	int n = 0;
 	unsigned char *buffer0 = buffer;
@@ -46,6 +55,7 @@ static int find_next_descriptor(unsigned char *buffer, int size,
 	if (num_skipped)
 		*num_skipped = n;
 	return buffer - buffer0;
+#endif
 }
 
 static void usb_parse_ssp_isoc_endpoint_companion(struct device *ddev,

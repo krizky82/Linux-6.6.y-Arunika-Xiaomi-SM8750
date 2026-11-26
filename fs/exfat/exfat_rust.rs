@@ -40,12 +40,14 @@ pub unsafe extern "C" fn rust_exfat_calc_chksum32(
     let bytes = unsafe { core::slice::from_raw_parts(data, len as usize) };
     let mut sum = chksum;
 
-    for (i, &byte) in bytes.iter().enumerate() {
-        if boot_sector && BOOT_SECTOR_SKIP.contains(&i) {
-            continue;
+    // A manual index: enumerate()'s counter is overflow-checked and would
+    // link a panic path, although it cannot exceed bytes.len().
+    let mut i: usize = 0;
+    for &byte in bytes {
+        if !(boot_sector && BOOT_SECTOR_SKIP.contains(&i)) {
+            sum = sum.rotate_right(1).wrapping_add(byte as u32);
         }
-
-        sum = sum.rotate_right(1).wrapping_add(byte as u32);
+        i = i.wrapping_add(1);
     }
 
     sum
@@ -71,8 +73,9 @@ pub unsafe extern "C" fn rust_exfat_striptail_len(
     let bytes = unsafe { core::slice::from_raw_parts(name, len as usize) };
     let mut trimmed = len;
 
-    while trimmed > 0 && bytes[(trimmed - 1) as usize] == b'.' {
-        trimmed -= 1;
+    // trimmed <= len == bytes.len(), so get() always succeeds here.
+    while trimmed > 0 && bytes.get(trimmed.wrapping_sub(1) as usize) == Some(&b'.') {
+        trimmed = trimmed.wrapping_sub(1);
     }
 
     trimmed
@@ -120,26 +123,149 @@ pub unsafe extern "C" fn rust_exfat_upcase_feed(
     let src = unsafe { core::slice::from_raw_parts(src, byte_len as usize) };
     let table = unsafe { core::slice::from_raw_parts_mut(table, table_len as usize) };
 
-    while consumed + 2 <= byte_len && index <= UTBL_INDEX_LIMIT {
+    // consumed <= byte_len throughout, so the subtraction cannot wrap.
+    while byte_len.wrapping_sub(consumed) >= 2 && index <= UTBL_INDEX_LIMIT {
         let off = consumed as usize;
-        let uni = u16::from_le_bytes([src[off], src[off + 1]]);
+        let (Some(&lo), Some(&hi)) = (src.get(off), src.get(off.wrapping_add(1))) else {
+            break;
+        };
+        let uni = u16::from_le_bytes([lo, hi]);
 
         if skip {
             index = index.saturating_add(uni as u32);
             skip = false;
         } else if uni as u32 == index {
-            index += 1;
+            // index <= UTBL_INDEX_LIMIT here.
+            index = index.wrapping_add(1);
         } else if uni == 0xFFFF {
             skip = true;
         } else {
             if let Some(slot) = table.get_mut(index as usize) {
                 *slot = uni;
             }
-            index += 1;
+            // index <= UTBL_INDEX_LIMIT here.
+            index = index.wrapping_add(1);
         }
 
-        consumed += 2;
+        consumed = consumed.wrapping_add(2);
     }
 
     RustUpcaseState { index, skip, consumed }
+}
+
+// Directory entry classification, from the type byte on the medium.
+
+/// `TYPE_*` values from exfat_fs.h.
+mod entry_type {
+    pub(super) const UNUSED: u32 = 0x0000;
+    pub(super) const DELETED: u32 = 0x0001;
+    pub(super) const INVALID: u32 = 0x0002;
+    pub(super) const CRITICAL_PRI: u32 = 0x0100;
+    pub(super) const BITMAP: u32 = 0x0101;
+    pub(super) const UPCASE: u32 = 0x0102;
+    pub(super) const VOLUME: u32 = 0x0103;
+    pub(super) const DIR: u32 = 0x0104;
+    pub(super) const FILE: u32 = 0x011F;
+    pub(super) const CRITICAL_SEC: u32 = 0x0200;
+    pub(super) const STREAM: u32 = 0x0201;
+    pub(super) const EXTEND: u32 = 0x0202;
+    pub(super) const ACL: u32 = 0x0203;
+    pub(super) const BENIGN_PRI: u32 = 0x0400;
+    pub(super) const GUID: u32 = 0x0401;
+    pub(super) const PADDING: u32 = 0x0402;
+    pub(super) const ACLTAB: u32 = 0x0403;
+    pub(super) const BENIGN_SEC: u32 = 0x0800;
+    pub(super) const VENDOR_EXT: u32 = 0x0801;
+    pub(super) const VENDOR_ALLOC: u32 = 0x0802;
+}
+
+/// `EXFAT_ATTR_SUBDIR` from exfat_raw.h.
+const EXFAT_ATTR_SUBDIR: u16 = 0x0010;
+
+/// `exfat_get_entry_type()`: what kind of entry a raw type byte describes.
+///
+/// `attr` is the file entry's attribute field; it only matters for
+/// `EXFAT_FILE` (0x85), where it tells a directory from a file.
+#[no_mangle]
+pub extern "C" fn rust_exfat_get_entry_type(raw: u8, attr: u16) -> c_uint {
+    use entry_type::*;
+
+    match raw {
+        0x00 => UNUSED,
+        0x01..=0x7f => DELETED,
+        0x80 => INVALID,
+        0x81 => BITMAP,
+        0x82 => UPCASE,
+        0x83 => VOLUME,
+        0x85 if attr & EXFAT_ATTR_SUBDIR != 0 => DIR,
+        0x85 => FILE,
+        0x84..=0x9f => CRITICAL_PRI,
+        0xa0 => GUID,
+        0xa1 => PADDING,
+        0xa2 => ACLTAB,
+        0xa3..=0xbf => BENIGN_PRI,
+        0xc0 => STREAM,
+        0xc1 => EXTEND,
+        0xc2 => ACL,
+        0xc3..=0xdf => CRITICAL_SEC,
+        0xe0 => VENDOR_EXT,
+        0xe1 => VENDOR_ALLOC,
+        _ => BENIGN_SEC,
+    }
+}
+
+/// `enum exfat_validate_dentry_mode` values from dir.c.
+const ES_MODE_GET_FILE_ENTRY: c_uint = 0;
+/// See [`ES_MODE_GET_FILE_ENTRY`].
+const ES_MODE_GET_STRM_ENTRY: c_uint = 1;
+/// See [`ES_MODE_GET_FILE_ENTRY`].
+const ES_MODE_GET_NAME_ENTRY: c_uint = 2;
+/// See [`ES_MODE_GET_FILE_ENTRY`].
+const ES_MODE_GET_BENIGN_SEC_ENTRY: c_uint = 4;
+
+/// `exfat_validate_entry()`: check that an entry may follow the previous ones
+/// of an entry set (file, stream, names, then benign secondaries), and
+/// advance `mode`. Returns false for an entry that breaks the order; `mode`
+/// is then left as it was, like the C version does.
+///
+/// # Safety
+/// `mode` must be valid for reads and writes.
+#[no_mangle]
+pub unsafe extern "C" fn rust_exfat_validate_entry(ty: c_uint, mode: *mut c_uint) -> bool {
+    use entry_type::*;
+
+    if ty == UNUSED || ty == DELETED {
+        return false;
+    }
+    // SAFETY: the caller passes a valid pointer.
+    let m = unsafe { &mut *mode };
+    match *m {
+        ES_MODE_GET_FILE_ENTRY => {
+            if ty != STREAM {
+                return false;
+            }
+            *m = ES_MODE_GET_STRM_ENTRY;
+        }
+        ES_MODE_GET_STRM_ENTRY => {
+            if ty != EXTEND {
+                return false;
+            }
+            *m = ES_MODE_GET_NAME_ENTRY;
+        }
+        ES_MODE_GET_NAME_ENTRY => {
+            if ty & BENIGN_SEC != 0 {
+                *m = ES_MODE_GET_BENIGN_SEC_ENTRY;
+            } else if ty != EXTEND {
+                return false;
+            }
+        }
+        // Assume an unrecognized benign secondary entry.
+        ES_MODE_GET_BENIGN_SEC_ENTRY => {
+            if ty & BENIGN_SEC == 0 {
+                return false;
+            }
+        }
+        _ => return false,
+    }
+    true
 }
