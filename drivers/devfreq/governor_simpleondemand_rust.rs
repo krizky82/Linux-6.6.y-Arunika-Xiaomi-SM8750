@@ -16,9 +16,9 @@ const EINVAL: c_int = 22;
 /// Select the target frequency from the bus utilisation.
 ///
 /// Writes the chosen frequency to `freq` and returns 0, or returns `-EINVAL`
-/// when the thresholds are inconsistent. The counters handed in are expected
-/// to have been scaled down by the caller if they were too large for the
-/// multiplications below.
+/// when the thresholds are inconsistent. Any counter values are accepted:
+/// none of the arithmetic below can overflow (and so panic with
+/// CONFIG_RUST_OVERFLOW_CHECKS).
 ///
 /// # Safety
 /// `freq` must be a valid pointer to a `unsigned long`.
@@ -48,14 +48,21 @@ pub unsafe extern "C" fn rust_simple_ondemand_target(
         return 0;
     }
 
+    // The caller only shifts the counters right by 7 once, so they can still
+    // be large here. With CONFIG_RUST_OVERFLOW_CHECKS an overflowing
+    // multiplication would panic, where the C version wraps. Compare in 128
+    // bits (multiplication only: a 128 bit division would need __udivti3,
+    // which the kernel does not provide).
+    let busy_pct = busy as u128 * 100;
+
     // Busy enough to justify the maximum frequency.
-    if busy * 100 > total * up {
+    if busy_pct > total as u128 * up as u128 {
         unsafe { freq.write(DEVFREQ_MAX_FREQ) };
         return 0;
     }
 
     // Close to the threshold: stay where we are.
-    if busy * 100 > total * (up - down) {
+    if busy_pct > total as u128 * (up - down) as u128 {
         unsafe { freq.write(current_frequency) };
         return 0;
     }
@@ -63,12 +70,24 @@ pub unsafe extern "C" fn rust_simple_ondemand_target(
     // Scale the frequency by the load, aiming slightly above the busy share
     // so the device does not sit just below the threshold.
     //
-    // u64 is enough here: the caller shifts the counters down to below 2^24
-    // before calling, so busy * current_frequency stays well inside 64 bits,
-    // and 128 bit arithmetic would pull in __udivti3, which the kernel does
-    // not provide.
-    let scaled = busy * (current_frequency as u64) / total;
-    let target = scaled * 100 / (up - down / 2);
+    // Here busy * 100 <= total * (up - down), so busy < total. If
+    // busy * current_frequency does not fit in 64 bits, scale both counters
+    // down further, as the caller's overflow shift does: the ratio is what
+    // matters, and total stays >= busy > 0. Results the C version gets
+    // without overflowing are unchanged.
+    let cur = current_frequency as u64;
+    let (mut b, mut t) = (busy, total);
+    while b.checked_mul(cur).is_none() {
+        b >>= 1;
+        t >>= 1;
+    }
+    let divisor = up - down / 2;
+    if t == 0 || divisor == 0 {
+        unsafe { freq.write(DEVFREQ_MAX_FREQ) };
+        return 0;
+    }
+    let scaled = b * cur / t;
+    let target = scaled.checked_mul(100).map_or(DEVFREQ_MAX_FREQ, |x| x / divisor);
 
     unsafe { freq.write(target) };
     0
