@@ -17,7 +17,9 @@ fn int_to_frac(x: i32) -> i32 {
 
 /// Multiply two fixed point numbers.
 fn mul_frac(x: i64, y: i64) -> i64 {
-    (x * y) >> FRAC_BITS
+    // Wrapping like the C s64 multiply: the gains are root-writable sysfs
+    // values, and an overflow must not panic the kernel.
+    x.wrapping_mul(y) >> FRAC_BITS
 }
 
 /// Divide two fixed point numbers.
@@ -69,7 +71,7 @@ pub extern "C" fn rust_ipa_pid(
 ) -> RustIpaPidResult {
     let max_power_frac = max_allocatable_power.wrapping_shl(FRAC_BITS) as i32;
 
-    let err = int_to_frac(control_temp - temperature);
+    let err = int_to_frac(control_temp.wrapping_sub(temperature));
 
     // Proportional term: the aggressive constant above the control
     // temperature, the passive one below it.
@@ -81,25 +83,25 @@ pub extern "C" fn rust_ipa_pid(
     let mut err_integral = err_integral;
 
     if err < int_to_frac(integral_cutoff) {
-        let i_next = i + mul_frac(k_i as i64, err as i64);
+        let i_next = i.wrapping_add(mul_frac(k_i as i64, err as i64));
 
         if i_next.abs() < max_power_frac as i64 {
             i = i_next;
-            err_integral += err as i64;
+            err_integral = err_integral.wrapping_add(err as i64);
         }
     }
 
     // Derivative term, divided by the sampling period.
     let d = if passive_delay_ms != 0 {
-        div_frac(mul_frac(k_d as i64, (err - prev_err) as i64), passive_delay_ms as i64)
+        div_frac(mul_frac(k_d as i64, err.wrapping_sub(prev_err) as i64), passive_delay_ms as i64)
     } else {
         0
     };
 
-    let mut power_range = p + i + d;
+    let mut power_range = p.wrapping_add(i).wrapping_add(d);
 
     // Feed forward the power the zone is known to be able to dissipate.
-    power_range = sustainable_power as i64 + (power_range >> FRAC_BITS);
+    power_range = (sustainable_power as i64).wrapping_add(power_range >> FRAC_BITS);
     power_range = power_range.clamp(0, max_allocatable_power as i64);
 
     RustIpaPidResult {
@@ -115,7 +117,7 @@ pub extern "C" fn rust_ipa_pid(
 
 /// Divide a 64 bit value by a 32 bit one, rounding to nearest.
 fn div_round_closest_ull(n: u64, d: u64) -> u64 {
-    (n + d / 2) / d
+    n.wrapping_add(d / 2) / d
 }
 
 /// Distribute the power budget among the cooling devices.
@@ -158,17 +160,17 @@ pub unsafe extern "C" fn rust_ipa_divvy_power(
     let mut capped_extra_power: u32 = 0;
 
     for idx in 0..n {
-        let req_range = req[idx] as u64 * power_range as u64;
+        let req_range = (req[idx] as u64).wrapping_mul(power_range as u64);
 
         granted[idx] = div_round_closest_ull(req_range, total_req_power as u64) as u32;
 
         if granted[idx] > max[idx] {
-            extra_power += granted[idx] - max[idx];
+            extra_power = extra_power.wrapping_add(granted[idx].wrapping_sub(max[idx]));
             granted[idx] = max[idx];
         }
 
-        extra_actor[idx] = max[idx] - granted[idx];
-        capped_extra_power += extra_actor[idx];
+        extra_actor[idx] = max[idx].wrapping_sub(granted[idx]);
+        capped_extra_power = capped_extra_power.wrapping_add(extra_actor[idx]);
     }
 
     if extra_power == 0 {
@@ -180,9 +182,10 @@ pub unsafe extern "C" fn rust_ipa_divvy_power(
     extra_power = extra_power.min(capped_extra_power);
     if capped_extra_power > 0 {
         for idx in 0..n {
-            let extra_range = extra_actor[idx] as u64 * extra_power as u64;
+            let extra_range = (extra_actor[idx] as u64).wrapping_mul(extra_power as u64);
 
-            granted[idx] += div_round_closest_ull(extra_range, capped_extra_power as u64) as u32;
+            granted[idx] = granted[idx]
+                .wrapping_add(div_round_closest_ull(extra_range, capped_extra_power as u64) as u32);
         }
     }
 }

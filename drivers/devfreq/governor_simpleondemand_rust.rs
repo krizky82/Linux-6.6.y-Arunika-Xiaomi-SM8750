@@ -62,7 +62,8 @@ pub unsafe extern "C" fn rust_simple_ondemand_target(
     }
 
     // Close to the threshold: stay where we are.
-    if busy_pct > total as u128 * (up - down) as u128 {
+    // up >= down is checked above.
+    if busy_pct > total as u128 * up.wrapping_sub(down) as u128 {
         unsafe { freq.write(current_frequency) };
         return 0;
     }
@@ -81,7 +82,7 @@ pub unsafe extern "C" fn rust_simple_ondemand_target(
         b >>= 1;
         t >>= 1;
     }
-    let divisor = up - down / 2;
+    let divisor = up.wrapping_sub(down / 2);
     if t == 0 || divisor == 0 {
         unsafe { freq.write(DEVFREQ_MAX_FREQ) };
         return 0;

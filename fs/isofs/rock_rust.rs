@@ -92,7 +92,7 @@ pub struct RustRockOverflow {
 /// that claims more space than it has is caught.
 #[no_mangle]
 pub extern "C" fn rust_rock_check_overflow(sig: u32, remaining: c_int) -> RustRockOverflow {
-    let needed = entry_size(sig) + RR_HEADER;
+    let needed = entry_size(sig).wrapping_add(RR_HEADER);
 
     RustRockOverflow {
         error: if needed > remaining { -EIO } else { 0 },
@@ -153,20 +153,22 @@ pub struct RustRockSetup {
 /// the record length and the name length come from the medium.
 #[no_mangle]
 pub extern "C" fn rust_rock_setup(de_len: u8, name_len: u8, rock_offset: c_int) -> RustRockSetup {
-    let mut chr_offset = ISO_DIR_RECORD_SIZE + name_len as i32;
+    // All values here are bytes of one directory record (<= 255 + 33):
+    // the arithmetic is the C int arithmetic and cannot wrap.
+    let mut chr_offset = ISO_DIR_RECORD_SIZE.wrapping_add(name_len as i32);
     if chr_offset & 1 != 0 {
-        chr_offset += 1;
+        chr_offset = chr_offset.wrapping_add(1);
     }
 
-    let mut len = de_len as i32 - chr_offset;
+    let mut len = (de_len as i32).wrapping_sub(chr_offset);
     if len < 0 {
         len = 0;
     }
 
     // A skip value from a preceding SP entry moves the start of the area.
     if rock_offset >= 0 {
-        chr_offset += rock_offset;
-        len -= rock_offset;
+        chr_offset = chr_offset.wrapping_add(rock_offset);
+        len = len.wrapping_sub(rock_offset);
         if len < 0 {
             len = 0;
         }
