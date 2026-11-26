@@ -33,6 +33,8 @@ struct utf8_table {
 	long    lval;
 };
 
+/* Only the C conversions use the table; nls_base_rust.rs has its own copy. */
+#if !(defined(CONFIG_RUST) && IS_BUILTIN(CONFIG_NLS))
 static const struct utf8_table utf8_table[] =
 {
     {0x80,  0x00,   0*6,    0x7F,           0,         /* 1 byte sequence */},
@@ -43,9 +45,25 @@ static const struct utf8_table utf8_table[] =
     {0xFE,  0xFC,   5*6,    0x7FFFFFFF,     0x4000000, /* 6 byte sequence */},
     {0,						       /* end of table    */}
 };
+#endif
 
 #define UNICODE_MAX	0x0010ffff
 #define PLANE_SIZE	0x00010000
+
+/*
+ * The UTF conversions below read text from outside the kernel (USB and UFS
+ * string descriptors, file names on removable media). With CONFIG_RUST they
+ * are done by nls_base_rust.rs, built in only when NLS is built in.
+ */
+#if defined(CONFIG_RUST) && IS_BUILTIN(CONFIG_NLS)
+#define NLS_UTF_RUST
+extern int rust_utf8_to_utf32(const u8 *s, int inlen, unicode_t *pu);
+extern int rust_utf32_to_utf8(unicode_t u, u8 *s, int maxout);
+extern int rust_utf8s_to_utf16s(const u8 *s, int inlen, int endian,
+				wchar_t *pwcs, int maxout);
+extern int rust_utf16s_to_utf8s(const wchar_t *pwcs, int inlen, int endian,
+				u8 *s, int maxout);
+#endif
 
 #define SURROGATE_MASK	0xfffff800
 #define SURROGATE_PAIR	0x0000d800
@@ -54,6 +72,9 @@ static const struct utf8_table utf8_table[] =
 
 int utf8_to_utf32(const u8 *s, int inlen, unicode_t *pu)
 {
+#ifdef NLS_UTF_RUST
+	return rust_utf8_to_utf32(s, inlen, pu);
+#else
 	unsigned long l;
 	int c0, c, nc;
 	const struct utf8_table *t;
@@ -83,11 +104,15 @@ int utf8_to_utf32(const u8 *s, int inlen, unicode_t *pu)
 		l = (l << 6) | c;
 	}
 	return -EILSEQ;
+#endif
 }
 EXPORT_SYMBOL(utf8_to_utf32);
 
 int utf32_to_utf8(unicode_t u, u8 *s, int maxout)
 {
+#ifdef NLS_UTF_RUST
+	return rust_utf32_to_utf8(u, s, maxout);
+#else
 	unsigned long l;
 	int c, nc;
 	const struct utf8_table *t;
@@ -114,6 +139,7 @@ int utf32_to_utf8(unicode_t u, u8 *s, int maxout)
 		}
 	}
 	return -EOVERFLOW;
+#endif
 }
 EXPORT_SYMBOL(utf32_to_utf8);
 
@@ -135,6 +161,9 @@ static inline void put_utf16(wchar_t *s, unsigned c, enum utf16_endian endian)
 int utf8s_to_utf16s(const u8 *s, int inlen, enum utf16_endian endian,
 		wchar_t *pwcs, int maxout)
 {
+#ifdef NLS_UTF_RUST
+	return rust_utf8s_to_utf16s(s, inlen, endian, pwcs, maxout);
+#else
 	u16 *op;
 	int size;
 	unicode_t u;
@@ -171,6 +200,7 @@ int utf8s_to_utf16s(const u8 *s, int inlen, enum utf16_endian endian,
 		}
 	}
 	return op - pwcs;
+#endif
 }
 EXPORT_SYMBOL(utf8s_to_utf16s);
 
@@ -189,6 +219,9 @@ static inline unsigned long get_utf16(unsigned c, enum utf16_endian endian)
 int utf16s_to_utf8s(const wchar_t *pwcs, int inlen, enum utf16_endian endian,
 		u8 *s, int maxout)
 {
+#ifdef NLS_UTF_RUST
+	return rust_utf16s_to_utf8s(pwcs, inlen, endian, s, maxout);
+#else
 	u8 *op;
 	int size;
 	unsigned long u, v;
@@ -240,6 +273,7 @@ int utf16s_to_utf8s(const wchar_t *pwcs, int inlen, enum utf16_endian endian,
 		}
 	}
 	return op - s;
+#endif
 }
 EXPORT_SYMBOL(utf16s_to_utf8s);
 

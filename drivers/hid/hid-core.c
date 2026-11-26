@@ -733,8 +733,50 @@ static void hid_device_release(struct device *dev)
  * items, though they are not used yet.
  */
 
+#ifdef CONFIG_RUST
+/* Report descriptor item decoding, in hid_rust.rs. */
+struct rust_hid_item {
+	unsigned int format;
+	u8 size;
+	u8 type;
+	u8 tag;
+	u32 data;
+	u32 data_offset;
+};
+extern long rust_hid_fetch_item(const u8 *start, long len,
+				struct rust_hid_item *item);
+#endif
+
 static u8 *fetch_item(__u8 *start, __u8 *end, struct hid_item *item)
 {
+#ifdef CONFIG_RUST
+	struct rust_hid_item r;
+	long used = rust_hid_fetch_item(start, end - start, &r);
+
+	if (used < 0)
+		return NULL;
+
+	item->format = r.format;
+	item->size = r.size;
+	item->type = r.type;
+	item->tag = r.tag;
+	if (r.format == HID_ITEM_FORMAT_LONG) {
+		item->data.longdata = start + r.data_offset;
+	} else {
+		switch (r.size) {
+		case 1:
+			item->data.u8 = r.data;
+			break;
+		case 2:
+			item->data.u16 = r.data;
+			break;
+		case 4:
+			item->data.u32 = r.data;
+			break;
+		}
+	}
+	return start + used;
+#else
 	u8 b;
 
 	if ((end - start) <= 0)
@@ -793,6 +835,7 @@ static u8 *fetch_item(__u8 *start, __u8 *end, struct hid_item *item)
 	}
 
 	return NULL;
+#endif
 }
 
 static void hid_scan_input_usage(struct hid_parser *parser, u32 usage)

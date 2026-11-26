@@ -62,6 +62,15 @@ struct fat_bios_param_block {
 	u32	fat32_vol_id;
 };
 
+#ifdef CONFIG_RUST
+/* Boot sector checks and layout arithmetic, in fat_rust.rs. */
+extern int rust_fat_check_bpb(u16 reserved, u8 fats, u8 media, u16 sector_size,
+			      u8 sec_per_clus, u16 fat_length, u32 fat32_length);
+extern int rust_fat_data_layout(u8 fats, unsigned long fat_length, u16 fat_start,
+				u32 rootdir_sectors, u32 total_sectors,
+				u32 *dir_start, u32 *data_start);
+#endif
+
 static int fat_default_codepage = CONFIG_FAT_DEFAULT_CODEPAGE;
 static char fat_default_iocharset[] = CONFIG_FAT_DEFAULT_IOCHARSET;
 
@@ -1480,6 +1489,44 @@ static int fat_read_bpb(struct super_block *sb, struct fat_boot_sector *b,
 	bpb->fat32_vol_id = get_unaligned_le32(b->fat32.vol_id);
 
 	/* Validate this looks like a FAT filesystem BPB */
+#ifdef CONFIG_RUST
+	switch (rust_fat_check_bpb(bpb->fat_reserved, bpb->fat_fats, b->media,
+				   bpb->fat_sector_size, bpb->fat_sec_per_clus,
+				   bpb->fat_fat_length, bpb->fat32_length)) {
+	case 0:
+		error = 0;
+		break;
+	case 1:
+		if (!silent)
+			fat_msg(sb, KERN_ERR,
+				"bogus number of reserved sectors");
+		break;
+	case 2:
+		if (!silent)
+			fat_msg(sb, KERN_ERR, "bogus number of FAT structure");
+		break;
+	case 3:
+		if (!silent)
+			fat_msg(sb, KERN_ERR, "invalid media value (0x%02x)",
+				(unsigned)b->media);
+		break;
+	case 4:
+		if (!silent)
+			fat_msg(sb, KERN_ERR, "bogus logical sector size %u",
+			       (unsigned)bpb->fat_sector_size);
+		break;
+	case 5:
+		if (!silent)
+			fat_msg(sb, KERN_ERR, "bogus sectors per cluster %u",
+				(unsigned)bpb->fat_sec_per_clus);
+		break;
+	default:
+		if (!silent)
+			fat_msg(sb, KERN_ERR, "bogus number of FAT sectors");
+		break;
+	}
+	return error;
+#else
 	if (!bpb->fat_reserved) {
 		if (!silent)
 			fat_msg(sb, KERN_ERR,
@@ -1530,6 +1577,7 @@ static int fat_read_bpb(struct super_block *sb, struct fat_boot_sector *b,
 
 out:
 	return error;
+#endif
 }
 
 static int fat_read_static_bpb(struct super_block *sb,
@@ -1774,6 +1822,29 @@ int fat_fill_super(struct super_block *sb, void *data, int silent, int isvfat,
 
 	rootdir_sectors = sbi->dir_entries
 		* sizeof(struct msdos_dir_entry) / sb->s_blocksize;
+#ifdef CONFIG_RUST
+	total_sectors = bpb.fat_sectors;
+	if (total_sectors == 0)
+		total_sectors = bpb.fat_total_sect;
+
+	switch (rust_fat_data_layout(sbi->fats, sbi->fat_length, sbi->fat_start,
+				     rootdir_sectors, total_sectors,
+				     &dir_start, &data_start)) {
+	case 0:
+		break;
+	case 1:
+		if (!silent)
+			fat_msg(sb, KERN_ERR,
+				"overflow of root dir or data layout");
+		goto out_invalid;
+	default:
+		if (!silent)
+			fat_msg(sb, KERN_ERR,
+				"data area starts beyond volume (%u > %u)",
+				data_start, total_sectors);
+		goto out_invalid;
+	}
+#else
 	if (check_mul_overflow(sbi->fats, sbi->fat_length, &dir_start) ||
 	    check_add_overflow(sbi->fat_start, dir_start, &dir_start) ||
 	    check_add_overflow(dir_start, rootdir_sectors, &data_start)) {
@@ -1794,6 +1865,7 @@ int fat_fill_super(struct super_block *sb, void *data, int silent, int isvfat,
 				data_start, total_sectors);
 		goto out_invalid;
 	}
+#endif
 
 	sbi->dir_start = dir_start;
 	sbi->data_start = data_start;

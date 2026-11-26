@@ -4,6 +4,10 @@
 #
 
 obj-$(CONFIG_NLS)		+= nls_base.o
+# The UTF conversions in Rust, only when NLS is built in (see nls_base.c).
+ifeq ($(CONFIG_NLS),y)
+obj-$(CONFIG_RUST)		+= nls_base_rust.o
+endif
 
 obj-$(CONFIG_NLS_CODEPAGE_437)	+= nls_cp437.o
 obj-$(CONFIG_NLS_CODEPAGE_737)	+= nls_cp737.o

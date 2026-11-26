@@ -14,9 +14,52 @@
 #include <linux/netfilter/x_tables.h>
 #include <linux/netfilter/xt_u32.h>
 
+/*
+ * The rule check and the match interpreter run in xt_u32_rust.rs. It has no
+ * callbacks (kCFI): it returns when it needs a packet word, and the loop in
+ * u32_match_it() loads it and calls again.
+ */
+#if defined(CONFIG_RUST) && IS_BUILTIN(CONFIG_NETFILTER_XT_MATCH_U32)
+#define XT_U32_RUST
+struct rust_u32_state {
+	u32 test, idx, at, val, phase, load_off;
+};
+enum { RUST_U32_LOAD, RUST_U32_MATCH, RUST_U32_NOMATCH };
+extern int rust_u32_checkentry(const struct xt_u32 *data);
+extern int rust_u32_step(const struct xt_u32 *data, u32 skb_len,
+			 struct rust_u32_state *st, u32 loaded);
+
+/* xt_u32_rust.rs mirrors these layouts. */
+static_assert(sizeof(struct xt_u32_location_element) == 8);
+static_assert(sizeof(struct xt_u32_value_element) == 8);
+static_assert(sizeof(struct xt_u32_test) == 180);
+static_assert(offsetof(struct xt_u32_test, nnums) == 176);
+static_assert(sizeof(struct xt_u32) == 1984);
+static_assert(offsetof(struct xt_u32, ntests) == 1980);
+#endif
+
 static bool u32_match_it(const struct xt_u32 *data,
 			 const struct sk_buff *skb)
 {
+#ifdef XT_U32_RUST
+	struct rust_u32_state st = {};
+	u32 word = 0;
+	__be32 n;
+
+	for (;;) {
+		switch (rust_u32_step(data, skb->len, &st, word)) {
+		case RUST_U32_LOAD:
+			if (skb_copy_bits(skb, st.load_off, &n, sizeof(n)) < 0)
+				BUG();
+			word = ntohl(n);
+			break;
+		case RUST_U32_MATCH:
+			return true;
+		default:
+			return false;
+		}
+	}
+#else
 	const struct xt_u32_test *ct;
 	unsigned int testind;
 	unsigned int nnums;
@@ -85,6 +128,7 @@ static bool u32_match_it(const struct xt_u32 *data,
 	}
 
 	return true;
+#endif
 }
 
 static bool u32_mt(const struct sk_buff *skb, struct xt_action_param *par)
@@ -98,6 +142,9 @@ static bool u32_mt(const struct sk_buff *skb, struct xt_action_param *par)
 
 static int u32_mt_checkentry(const struct xt_mtchk_param *par)
 {
+#ifdef XT_U32_RUST
+	return rust_u32_checkentry(par->matchinfo);
+#else
 	const struct xt_u32 *data = par->matchinfo;
 	const struct xt_u32_test *ct;
 	unsigned int i, j;
@@ -124,6 +171,7 @@ static int u32_mt_checkentry(const struct xt_mtchk_param *par)
 	}
 
 	return 0;
+#endif
 }
 
 static struct xt_match xt_u32_mt_reg __read_mostly = {
