@@ -103,15 +103,18 @@ pub extern "C" fn rust_rock_check_overflow(sig: u32, remaining: c_int) -> RustRo
 /// Check that a continuation area can be read.
 ///
 /// The three fields come from the medium, so they are checked against the
-/// block size and against the number of zones in the volume before anything is
-/// read or allocated.
+/// block size and against the selected session before anything is read or
+/// allocated. The extent is an absolute block number, so on multisession
+/// media it has to lie in [session_start, session_end); zero means "no
+/// continuation area" and is not checked.
 #[no_mangle]
 pub extern "C" fn rust_rock_check_ce(
     cont_offset: c_int,
     cont_size: c_int,
     blocksize: c_int,
     cont_extent: c_int,
-    nzones: u64,
+    session_start: u64,
+    session_end: u64,
 ) -> RustRockCeError {
     let offset = cont_offset as u32;
     let size = cont_size as u32;
@@ -125,7 +128,8 @@ pub extern "C" fn rust_rock_check_ce(
         return RustRockCeError::OutOfBlock;
     }
 
-    if (cont_extent as u32) as u64 >= nzones {
+    let extent = (cont_extent as u32) as u64;
+    if extent != 0 && (extent < session_start || extent >= session_end) {
         return RustRockCeError::PastVolume;
     }
 

@@ -252,7 +252,7 @@ static void nvmet_execute_disc_get_log_page(struct nvmet_req *req)
 	if (offset > alloc_len) {
 		req->error_loc =
 			offsetof(struct nvme_get_log_page_command, lpo);
-		status = NVME_SC_INVALID_FIELD | NVME_STATUS_DNR;
+		status = NVME_SC_INVALID_FIELD | NVME_SC_DNR;
 		goto out_free_buffer;
 	}
 
