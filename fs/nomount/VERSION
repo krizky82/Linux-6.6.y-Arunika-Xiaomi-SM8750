@@ -1,0 +1,5 @@
+NoMount (https://github.com/maxsteeel/nomount) kernel/src, built in as fs/nomount
+  branch dev, commit 87b0596 (2026-11-26, 796 commits), version "23 (796)"
+  Local change: the commit count is pinned in the Makefile (no .git here).
+  The userspace metamodule detects the built-in code (`nm version`) and does
+  not load its nomount.ko.
