@@ -28,6 +28,30 @@ unsigned int snd_usb_combine_bytes(unsigned char *bytes, int size)
  * parse descriptor buffer and return the pointer starting the given
  * descriptor type.
  */
+#if defined(CONFIG_RUST) && IS_BUILTIN(CONFIG_SND_USB_AUDIO)
+/* The descriptor searches run in helper_rust.rs. */
+extern void *rust_snd_usb_find_desc(void *descstart, int desclen,
+				    void *after, u8 dtype);
+extern void *rust_snd_usb_find_csint_desc(void *buffer, int buflen,
+					  void *after, u8 dsubtype);
+
+/*
+ * find a descriptor of the given type in the buffer; NULL if none,
+ * or if it is not entirely within the buffer.
+ */
+void *snd_usb_find_desc(void *descstart, int desclen, void *after, u8 dtype)
+{
+	return rust_snd_usb_find_desc(descstart, desclen, after, dtype);
+}
+
+/*
+ * find a class-specified interface descriptor with the given subtype.
+ */
+void *snd_usb_find_csint_desc(void *buffer, int buflen, void *after, u8 dsubtype)
+{
+	return rust_snd_usb_find_csint_desc(buffer, buflen, after, dsubtype);
+}
+#else
 void *snd_usb_find_desc(void *descstart, int desclen, void *after, u8 dtype)
 {
 	u8 *p, *end, *next;
@@ -62,6 +86,7 @@ void *snd_usb_find_csint_desc(void *buffer, int buflen, void *after, u8 dsubtype
 	}
 	return NULL;
 }
+#endif
 EXPORT_SYMBOL_GPL(snd_usb_find_csint_desc);
 
 /*

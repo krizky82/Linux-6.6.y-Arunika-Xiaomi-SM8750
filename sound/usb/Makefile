@@ -23,6 +23,9 @@ snd-usb-audio-objs := 	card.o \
 			validate.o
 
 snd-usb-audio-$(CONFIG_SND_USB_AUDIO_MIDI_V2) += midi2.o
+ifeq ($(CONFIG_SND_USB_AUDIO),y)
+snd-usb-audio-$(CONFIG_RUST) += helper_rust.o
+endif
 snd-usb-audio-$(CONFIG_SND_USB_AUDIO_USE_MEDIA_CONTROLLER) += media.o
 
 snd-usbmidi-lib-objs := midi.o

@@ -26,6 +26,17 @@
 
 #include "uvcvideo.h"
 
+#if defined(CONFIG_RUST) && IS_BUILTIN(CONFIG_USB_VIDEO_CLASS)
+/* uvc_driver_rust.rs mirrors this layout. */
+struct rust_uvc_counts {
+	u32 nformats, nframes, nintervals, nunsupported;
+	u8 unsupported[16];
+};
+static_assert(sizeof(struct rust_uvc_counts) == 32);
+extern void rust_uvc_count_formats(const unsigned char *buffer, int buflen,
+				   struct rust_uvc_counts *out);
+#endif
+
 #define DRIVER_AUTHOR		"Laurent Pinchart " \
 				"<laurent.pinchart@ideasonboard.com>"
 #define DRIVER_DESC		"USB Video Class driver"
@@ -651,6 +662,26 @@ static int uvc_parse_streaming(struct uvc_device *dev,
 	buflen -= buffer[0];
 	buffer += buffer[0];
 
+#if defined(CONFIG_RUST) && IS_BUILTIN(CONFIG_USB_VIDEO_CLASS)
+	/* Count the format and frame descriptors (uvc_driver_rust.rs). */
+	{
+		struct rust_uvc_counts cnt = {};
+		unsigned int u;
+
+		_buffer = buffer;
+		_buflen = buflen;
+		rust_uvc_count_formats(buffer, buflen, &cnt);
+		for (u = 0; u < cnt.nunsupported &&
+			    u < ARRAY_SIZE(cnt.unsupported); u++)
+			uvc_dbg(dev, DESCR,
+				"device %d videostreaming interface %d FORMAT %u is not supported\n",
+				dev->udev->devnum,
+				alts->desc.bInterfaceNumber, cnt.unsupported[u]);
+		nformats = cnt.nformats;
+		nframes = cnt.nframes;
+		nintervals = cnt.nintervals;
+	}
+#else
 	_buffer = buffer;
 	_buflen = buflen;
 
@@ -698,6 +729,7 @@ static int uvc_parse_streaming(struct uvc_device *dev,
 		_buflen -= _buffer[0];
 		_buffer += _buffer[0];
 	}
+#endif
 
 	if (nformats == 0) {
 		uvc_dbg(dev, DESCR,
