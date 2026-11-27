@@ -12,6 +12,75 @@
 #include <linux/asn1_decoder.h>
 #include <linux/asn1_ber_bytecode.h>
 
+#if defined(CONFIG_RUST) && IS_BUILTIN(CONFIG_ASN1)
+/*
+ * The bytecode machine runs in asn1_decoder_rust.rs; the action functions are
+ * called from here (an indirect call from Rust would trap under kCFI).
+ * asn1_decoder_rust.rs mirrors this layout.
+ */
+struct rust_asn1_state {
+	size_t buflen, datalen, pc, dp, tdp, len;
+	size_t act_off, act_len;
+	unsigned char act, act_hdr, act_tag;
+	unsigned char tag, csp, jsp, optag, hdr, flags;
+	unsigned char err, err_op;
+	unsigned char jump_stack[10];
+	unsigned char cons_hdrlen_stack[10];
+	unsigned short cons_dp_stack[10];
+	unsigned short cons_datalen_stack[10];
+};
+static_assert(sizeof(struct rust_asn1_state) == 136);
+
+#define RUST_ASN1_DONE		0
+#define RUST_ASN1_ACTION	1
+#define RUST_ASN1_ERR_STACKS	1
+#define RUST_ASN1_ERR_RESERVED	2
+
+extern int rust_asn1_step(const unsigned char *machine, size_t machlen,
+			  const unsigned char *data,
+			  struct rust_asn1_state *st);
+
+/**
+ * asn1_ber_decoder - Decoder BER/DER/CER ASN.1 according to pattern
+ * @decoder: The decoder definition (produced by asn1_compiler)
+ * @context: The caller's context (to be passed to the action functions)
+ * @data: The encoded data
+ * @datalen: The size of the encoded data
+ *
+ * Decode BER/DER/CER encoded ASN.1 data according to a bytecode pattern
+ * produced by asn1_compiler.  Action functions are called on marked tags to
+ * allow the caller to retrieve significant data.
+ */
+int asn1_ber_decoder(const struct asn1_decoder *decoder,
+		     void *context,
+		     const unsigned char *data,
+		     size_t datalen)
+{
+	struct rust_asn1_state st = { .buflen = datalen, .datalen = datalen };
+	int ret;
+
+	if (datalen > 65535)
+		return -EMSGSIZE;
+
+	for (;;) {
+		ret = rust_asn1_step(decoder->machine, decoder->machlen, data, &st);
+		if (ret != RUST_ASN1_ACTION)
+			break;
+		ret = decoder->actions[st.act](context, st.act_hdr, st.act_tag,
+					       data + st.act_off, st.act_len);
+		if (ret < 0)
+			return ret;
+	}
+
+	if (st.err == RUST_ASN1_ERR_STACKS)
+		pr_err("ASN.1 decoder error: Stacks not empty at completion (%u, %u)\n",
+		       st.jsp, st.csp);
+	else if (st.err == RUST_ASN1_ERR_RESERVED)
+		pr_err("ASN.1 decoder error: Found reserved opcode (%u) pc=%zu\n",
+		       st.err_op, st.pc);
+	return ret;
+}
+#else
 static const unsigned char asn1_op_lengths[ASN1_OP__NR] = {
 	/*					OPC TAG JMP ACT */
 	[ASN1_OP_MATCH]				= 1 + 1,
@@ -516,6 +585,7 @@ error:
 		 errmsg, pc, dp, optag, tag, len);
 	return -EBADMSG;
 }
+#endif
 EXPORT_SYMBOL_GPL(asn1_ber_decoder);
 
 MODULE_LICENSE("GPL");
