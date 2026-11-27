@@ -1035,15 +1035,6 @@ static void iolatency_pd_offline(struct blkg_policy_data *pd)
 static void iolatency_pd_free(struct blkg_policy_data *pd)
 {
 	struct iolatency_grp *iolat = pd_to_lat(pd);
-	free_percpu(iolat->stats);
-	kfree(iolat);
-}
-
-static struct cftype iolatency_files[] = {
-	{
-		.name = "latency",
-		.flags = CFTYPE_NOT_ON_ROOT,
-		.seq_show = iolatency_print_limit,
 	struct blkcg_gq *blkg = pd_to_blkg(pd);
 
 	/*
@@ -1053,6 +1044,15 @@ static struct cftype iolatency_files[] = {
 	 */
 	if (blkg)
 		blkcg_clear_delay(blkg);
+	free_percpu(iolat->stats);
+	kfree(iolat);
+}
+
+static struct cftype iolatency_files[] = {
+	{
+		.name = "latency",
+		.flags = CFTYPE_NOT_ON_ROOT,
+		.seq_show = iolatency_print_limit,
 		.write = iolatency_set_limit,
 	},
 	{}
