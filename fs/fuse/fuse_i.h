@@ -289,7 +289,6 @@ struct fuse_file {
 	/** Entry on inode's write_files list */
 	struct list_head write_entry;
 
-	bool is_pinned:1;
 	/* Readdir related */
 	struct {
 		/*
@@ -372,6 +371,10 @@ struct fuse_args {
 	bool page_replace:1;
 	bool may_block:1;
 	bool is_ext:1;
+#ifndef __GENKSYMS__
+	/* ANDROID: fits in the existing bitfield, so the layout is unchanged */
+	bool is_pinned:1;
+#endif
 	struct fuse_in_arg in_args[FUSE_MAX_IN_ARGS];
 	struct fuse_arg out_args[FUSE_MAX_OUT_ARGS];
 	void (*end)(struct fuse_mount *fm, struct fuse_args *args, int error);
