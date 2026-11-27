@@ -70,6 +70,27 @@ static const char *const dccprotos[] = {
  *	ad_beg_p	returns pointer to first byte of addr data
  *	ad_end_p	returns pointer to last byte of addr data
  */
+#if defined(CONFIG_RUST) && IS_BUILTIN(CONFIG_NF_CONNTRACK_IRC)
+/* parse_dcc() runs in nf_conntrack_irc_rust.rs. */
+extern int rust_irc_parse_dcc(const char *data, size_t len, u32 *ip,
+			      u16 *port, size_t *beg, size_t *end);
+
+static int parse_dcc(char *data, const char *data_end, __be32 *ip,
+		     u_int16_t *port, char **ad_beg_p, char **ad_end_p)
+{
+	size_t beg = 0, end = 0;
+	u32 hip = 0;
+	int ret;
+
+	ret = rust_irc_parse_dcc(data, data_end - data, &hip, port, &beg, &end);
+	if (ret)
+		return ret;
+	*ad_beg_p = data + beg;
+	*ip = cpu_to_be32(hip);
+	*ad_end_p = data + end;
+	return 0;
+}
+#else
 static int parse_dcc(char *data, const char *data_end, __be32 *ip,
 		     u_int16_t *port, char **ad_beg_p, char **ad_end_p)
 {
@@ -103,6 +124,7 @@ static int parse_dcc(char *data, const char *data_end, __be32 *ip,
 
 	return 0;
 }
+#endif
 
 static int help(struct sk_buff *skb, unsigned int protoff,
 		struct nf_conn *ct, enum ip_conntrack_info ctinfo)

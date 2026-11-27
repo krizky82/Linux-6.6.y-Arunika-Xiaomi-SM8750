@@ -282,6 +282,65 @@ static int try_epsv_response(const char *data, size_t dlen,
 	return get_port(data, 3, dlen, delim, &cmd->u.tcp.port);
 }
 
+#if defined(CONFIG_RUST) && IS_BUILTIN(CONFIG_NF_CONNTRACK_FTP)
+/*
+ * find_pattern() and the number parsers run in nf_conntrack_ftp_rust.rs; it
+ * returns the command fields the C parsers write, and they are written here.
+ * nf_conntrack_ftp_rust.rs mirrors this layout.
+ */
+struct rust_ftp_cmd {
+	u32 ip;
+	u8 ip6[16];
+	u16 port;
+	u8 set_ip, set_ip6, set_port;
+};
+static_assert(sizeof(struct rust_ftp_cmd) == 28);
+
+#define RUST_FTP_GETNUM_RFC959	0
+#define RUST_FTP_GETNUM_EPRT	1
+#define RUST_FTP_GETNUM_RFC1123	2
+#define RUST_FTP_GETNUM_EPSV	3
+
+extern int rust_ftp_find_pattern(const char *data, size_t dlen,
+				 const char *pattern, size_t plen,
+				 char skip, char term, int getnum, u16 l3num,
+				 unsigned int *numoff, unsigned int *numlen,
+				 struct rust_ftp_cmd *cmd);
+
+/* Return 1 for match, 0 for accept, -1 for partial. */
+static int find_pattern(const char *data, size_t dlen,
+			const char *pattern, size_t plen,
+			char skip, char term,
+			unsigned int *numoff,
+			unsigned int *numlen,
+			struct nf_conntrack_man *cmd,
+			int (*getnum)(const char *, size_t,
+				      struct nf_conntrack_man *, char,
+				      unsigned int *))
+{
+	struct rust_ftp_cmd out = {};
+	int kind, ret;
+
+	if (getnum == try_rfc959)
+		kind = RUST_FTP_GETNUM_RFC959;
+	else if (getnum == try_eprt)
+		kind = RUST_FTP_GETNUM_EPRT;
+	else if (getnum == try_rfc1123)
+		kind = RUST_FTP_GETNUM_RFC1123;
+	else
+		kind = RUST_FTP_GETNUM_EPSV;
+
+	ret = rust_ftp_find_pattern(data, dlen, pattern, plen, skip, term, kind,
+				    cmd->l3num, numoff, numlen, &out);
+	if (out.set_ip)
+		cmd->u3.ip = htonl(out.ip);
+	if (out.set_ip6)
+		memcpy(cmd->u3.ip6, out.ip6, sizeof(out.ip6));
+	if (out.set_port)
+		cmd->u.tcp.port = htons(out.port);
+	return ret;
+}
+#else
 /* Return 1 for match, 0 for accept, -1 for partial. */
 static int find_pattern(const char *data, size_t dlen,
 			const char *pattern, size_t plen,
@@ -328,6 +387,7 @@ static int find_pattern(const char *data, size_t dlen,
 	pr_debug("Match succeeded!\n");
 	return 1;
 }
+#endif
 
 /* Look up to see if we're just after a \n. */
 static int find_nl_seq(u32 seq, const struct nf_ct_ftp_master *info, int dir)
