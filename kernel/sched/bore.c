@@ -145,21 +145,33 @@ void restart_burst_rescale_deadline(struct sched_entity *se) {
 static inline bool task_is_bore_eligible(struct task_struct *p)
 {return p && p->sched_class == &fair_sched_class && !p->exit_state;}
 
+/*
+ * Re-weight every fair task after sched_bore is toggled.
+ *
+ * task_rq_lock() holds p->pi_lock and re-checks task_rq() until the rq lock
+ * taken is the one of the rq the task is on; reading task_rq() and then
+ * locking that rq lets the task migrate in between, and reweight_entity()
+ * would then rework another CPU's cfs_rq under the wrong lock. The class is
+ * re-checked under the lock, since it can change before the lock is taken.
+ * Same pattern as normalize_rt_tasks(): tasklist_lock read-held, every
+ * thread (not only group leaders), and interrupts enabled between tasks.
+ */
 static void reset_task_weights_bore(void) {
-	struct task_struct *task;
+	struct task_struct *g, *task;
 	struct rq *rq;
 	struct rq_flags rf;
 
-	write_lock_irq(&tasklist_lock);
-	for_each_process(task) {
+	read_lock(&tasklist_lock);
+	for_each_process_thread(g, task) {
 		if (!task_is_bore_eligible(task)) continue;
-		rq = task_rq(task);
-		rq_lock_irqsave(rq, &rf);
-		update_rq_clock(rq);
-		reweight_task_by_prio(task, effective_prio(task));
-		rq_unlock_irqrestore(rq, &rf);
+		rq = task_rq_lock(task, &rf);
+		if (task_is_bore_eligible(task)) {
+			update_rq_clock(rq);
+			reweight_task_by_prio(task, effective_prio(task));
+		}
+		task_rq_unlock(rq, task, &rf);
 	}
-	write_unlock_irq(&tasklist_lock);
+	read_unlock(&tasklist_lock);
 }
 
 int sched_bore_update_handler(struct ctl_table *table, int write,
