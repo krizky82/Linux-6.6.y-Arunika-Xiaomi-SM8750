@@ -28,7 +28,6 @@
  * Unlike XMIT_RECURSION_LIMIT (8) used in the no-qdisc path, tunnel
  * recursion involves route lookups and full IP output, consuming much
  * more stack per level, so a lower limit is needed.
- * (This tree drops the tunnel-xmit users; GSO segmentation uses it.)
  */
 #define IP_TUNNEL_RECURSION_LIMIT	4
 
