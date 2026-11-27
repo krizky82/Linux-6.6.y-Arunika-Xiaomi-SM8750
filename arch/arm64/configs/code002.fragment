@@ -58,7 +58,9 @@ CONFIG_DAMON_PADDR=y
 CONFIG_DAMON_SYSFS=y
 CONFIG_DAMON_RECLAIM=y
 CONFIG_DAMON_LRU_SORT=y
-CONFIG_HZ_300=y
+# Stock GKI and the Xiaomi/Qualcomm vendor modules are built with HZ=250:
+# their compile-time jiffies constants assume it.
+CONFIG_HZ_250=y
 
 # ===== zram 多压缩器（配合 systemless 模块替换厂商 zram.ko）=====
 CONFIG_ZRAM_MULTI_COMP=y
