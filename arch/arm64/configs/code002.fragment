@@ -62,6 +62,9 @@ CONFIG_DAMON_LRU_SORT=y
 # their compile-time jiffies constants assume it.
 CONFIG_HZ_250=y
 
+# AutoFDO with the GKI profile in android/gki/aarch64/afdo (see scripts/Makefile.autofdo)
+CONFIG_AUTOFDO_CLANG=y
+
 # ===== zram 多压缩器（配合 systemless 模块替换厂商 zram.ko）=====
 CONFIG_ZRAM_MULTI_COMP=y
 CONFIG_ZRAM_WRITEBACK=y

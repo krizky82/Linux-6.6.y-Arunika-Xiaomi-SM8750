@@ -8,6 +8,11 @@ ifndef CONFIG_DEBUG_INFO
   CFLAGS_AUTOFDO_CLANG += -gmlt
 endif
 
+# ANDROID: Kleaf passes the GKI profile in CLANG_AUTOFDO_PROFILE; default to
+# the in-tree one so that a plain make build gets the same optimisation.
+# Build with CLANG_AUTOFDO_PROFILE= (empty) for a profile-collection build.
+CLANG_AUTOFDO_PROFILE ?= $(wildcard $(srctree)/android/gki/$(SRCARCH:arm64=aarch64)/afdo/kernel.afdo)
+
 ifdef CLANG_AUTOFDO_PROFILE
   CFLAGS_AUTOFDO_CLANG += -fprofile-sample-use=$(CLANG_AUTOFDO_PROFILE)
 endif
