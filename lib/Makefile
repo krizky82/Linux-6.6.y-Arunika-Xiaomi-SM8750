@@ -217,6 +217,7 @@ lib-$(CONFIG_DECOMPRESS_ZSTD) += decompress_unzstd.o
 obj-$(CONFIG_TEXTSEARCH) += textsearch.o
 obj-$(CONFIG_TEXTSEARCH_KMP) += ts_kmp.o
 obj-$(CONFIG_TEXTSEARCH_BM) += ts_bm.o
+obj-$(and $(or $(CONFIG_TEXTSEARCH_KMP),$(CONFIG_TEXTSEARCH_BM)),$(CONFIG_RUST)) += textsearch_rust.o
 obj-$(CONFIG_TEXTSEARCH_FSM) += ts_fsm.o
 obj-$(CONFIG_SMP) += percpu_counter.o
 obj-$(CONFIG_AUDIT_GENERIC) += audit.o

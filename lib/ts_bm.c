@@ -55,6 +55,46 @@ struct ts_bm
 	unsigned int	good_shift[];
 };
 
+#if defined(CONFIG_RUST) && IS_BUILTIN(CONFIG_TEXTSEARCH_BM)
+/* The search of each block and the shift tables run in textsearch_rust.rs. */
+extern u32 rust_bm_find_block(const u8 *pattern, u32 patlen,
+			      const unsigned int *bad_shift,
+			      const unsigned int *good_shift,
+			      const u8 *text, u32 text_len, u8 icase);
+extern void rust_bm_prefix_tbl(const u8 *pattern, u32 patlen,
+			       unsigned int *bad_shift,
+			       unsigned int *good_shift, int flags);
+
+static unsigned int bm_find(struct ts_config *conf, struct ts_state *state)
+{
+	struct ts_bm *bm = ts_config_priv(conf);
+	unsigned int text_len, consumed = state->offset;
+	const u8 *text;
+	const u8 icase = conf->flags & TS_IGNORECASE;
+	u32 off;
+
+	for (;;) {
+		text_len = conf->get_next_block(consumed, &text, conf, state);
+
+		if (unlikely(text_len == 0))
+			break;
+
+		off = rust_bm_find_block(bm->pattern, bm->patlen, bm->bad_shift,
+					 bm->good_shift, text, text_len, icase);
+		if (off != UINT_MAX)
+			return consumed + off;
+		consumed += text_len;
+	}
+
+	return UINT_MAX;
+}
+
+static void compute_prefix_tbl(struct ts_bm *bm, int flags)
+{
+	rust_bm_prefix_tbl(bm->pattern, bm->patlen, bm->bad_shift,
+			   bm->good_shift, flags);
+}
+#else
 static unsigned int matchpat(const u8 *pattern, unsigned int patlen,
 			     const u8 *text, bool icase)
 {
@@ -156,6 +196,8 @@ static void compute_prefix_tbl(struct ts_bm *bm, int flags)
 			}
 	}
 }
+#endif
+
 
 static struct ts_config *bm_init(const void *pattern, unsigned int len,
 				 gfp_t gfp_mask, int flags)

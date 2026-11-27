@@ -39,6 +39,49 @@ struct ts_kmp
 	unsigned int	prefix_tbl[];
 };
 
+#if defined(CONFIG_RUST) && IS_BUILTIN(CONFIG_TEXTSEARCH_KMP)
+/* The search of each block and the prefix table run in textsearch_rust.rs. */
+extern u32 rust_kmp_find_block(const u8 *pattern, u32 pattern_len,
+			       const unsigned int *prefix_tbl,
+			       const u8 *text, u32 text_len, int icase,
+			       unsigned int *q);
+extern void rust_kmp_prefix_tbl(const u8 *pattern, u32 len,
+				unsigned int *prefix_tbl, int flags);
+
+static unsigned int kmp_find(struct ts_config *conf, struct ts_state *state)
+{
+	struct ts_kmp *kmp = ts_config_priv(conf);
+	unsigned int q = 0, text_len, consumed = state->offset;
+	const u8 *text;
+	const int icase = conf->flags & TS_IGNORECASE;
+	u32 end;
+
+	for (;;) {
+		text_len = conf->get_next_block(consumed, &text, conf, state);
+
+		if (unlikely(text_len == 0))
+			break;
+
+		end = rust_kmp_find_block(kmp->pattern, kmp->pattern_len,
+					  kmp->prefix_tbl, text, text_len,
+					  icase, &q);
+		if (unlikely(end != UINT_MAX)) {
+			state->offset = consumed + end;
+			return state->offset - kmp->pattern_len;
+		}
+
+		consumed += text_len;
+	}
+
+	return UINT_MAX;
+}
+
+static inline void compute_prefix_tbl(const u8 *pattern, unsigned int len,
+				      unsigned int *prefix_tbl, int flags)
+{
+	rust_kmp_prefix_tbl(pattern, len, prefix_tbl, flags);
+}
+#else
 static unsigned int kmp_find(struct ts_config *conf, struct ts_state *state)
 {
 	struct ts_kmp *kmp = ts_config_priv(conf);
@@ -87,6 +130,8 @@ static inline void compute_prefix_tbl(const u8 *pattern, unsigned int len,
 		prefix_tbl[q] = k;
 	}
 }
+#endif
+
 
 static struct ts_config *kmp_init(const void *pattern, unsigned int len,
 				  gfp_t gfp_mask, int flags)
