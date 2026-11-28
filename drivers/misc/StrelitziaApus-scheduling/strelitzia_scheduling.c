@@ -40,16 +40,19 @@
  *   掩码: 0x0f 或 0-3
  *   comm 写 "." 表示该 uid 的兜底
  *
- * ── 用户态开关 ──
+ * ── 用户态开关（sysfs，root 可写）──
  *   /sys/module/strelitzia_scheduling/parameters/enabled   1 开 / 0 关（还原全部）
- *   开机参数 strelitzia_scheduling.enabled=0 默认关闭
+ *   /sys/module/strelitzia_scheduling/parameters/uclamp    1 设 uclamp_min / 0 只设亲和性
+ *   开机参数 strelitzia_scheduling.enabled=0 / strelitzia_scheduling.uclamp=0
  *
  * ── debugfs 覆盖 ──
- *   rules   写入新的规则表（整体替换内建默认表）
+ *   rules   写入新的规则表（整体替换内建默认表）；
+ *           写 "reset" 回到内建默认表，写 "clear" 停用并还原所有线程
  *   scene   切场景 idle/touch/boost（自动重扫）
  *   apply   手动触发追溯扫描
- *   enable  同 enabled 参数（可读）
- *   写 "reset" 回到内建默认表；写 "clear" 停用并还原所有线程
+ *   dump    列出命中规则的线程、亲和性和 uclamp
+ *   user 版系统默认不挂 debugfs：mount -t debugfs none /sys/kernel/debug。
+ *   开关和 uclamp 已移到上面的 sysfs 参数（mod）。
  */
 
 #define pr_fmt(fmt) "sa-sched: " fmt
@@ -578,7 +581,7 @@ static void sa_pin(struct task_struct *p, const struct cpumask *mask,
 	 * 永远不会被放回（QEMU 测试里复现过）。uclamp_set 按"这次是否要设"
 	 * 预先记下：写入失败时它为真也无害（还原时写回的就是当前值）。
 	 */
-	uset = umin && sa_uclamp_on;
+	uset = umin && READ_ONCE(sa_uclamp_on);
 	if (!old || old->uclamp_set != uset) {
 		struct sa_mark *prev;
 
@@ -917,7 +920,7 @@ static void sa_revert_all(void)
 	flush_work(&sa_revert);
 }
 
-/* mod：总开关，sysfs 参数 enabled 和 debugfs enable 共用 */
+/* mod：总开关（sysfs 参数 enabled） */
 static void sa_set_enabled(bool on)
 {
 	mutex_lock(&sa_enable_mutex);
@@ -1418,83 +1421,6 @@ static const struct file_operations sa_dump_fops = {
 	.release	= single_release,
 };
 
-static ssize_t sa_enable_write(struct file *file, const char __user *ubuf,
-			       size_t count, loff_t *ppos)
-{
-	char buf[8] = { };
-
-	if (!count || count >= sizeof(buf))
-		return -EINVAL;
-	if (copy_from_user(buf, ubuf, count))
-		return -EFAULT;
-
-	if (buf[0] != '0') {
-		/* 早于 T+8s 写 1 也立即武装（与以前相同） */
-		mutex_lock(&sa_enable_mutex);
-		WRITE_ONCE(sa_armed, true);
-		mutex_unlock(&sa_enable_mutex);
-	}
-	sa_set_enabled(buf[0] != '0');
-	return count;
-}
-
-static int sa_enable_show(struct seq_file *m, void *v)
-{
-	seq_printf(m, "%d\n", READ_ONCE(sa_enabled) ? 1 : 0);
-	return 0;
-}
-
-static int sa_enable_open(struct inode *inode, struct file *file)
-{
-	return single_open(file, sa_enable_show, NULL);
-}
-
-static const struct file_operations sa_enable_fops = {
-	.owner		= THIS_MODULE,
-	.open		= sa_enable_open,
-	.read		= seq_read,
-	.write		= sa_enable_write,
-	.llseek		= seq_lseek,
-	.release	= single_release,
-};
-
-
-static int sa_uclamp_show(struct seq_file *m, void *v)
-{
-	seq_printf(m, "%d\n", sa_uclamp_on ? 1 : 0);
-	return 0;
-}
-
-static int sa_uclamp_open(struct inode *inode, struct file *file)
-{
-	return single_open(file, sa_uclamp_show, NULL);
-}
-
-static ssize_t sa_uclamp_write(struct file *file, const char __user *ubuf,
-			       size_t count, loff_t *ppos)
-{
-	char buf[8] = { };
-
-	if (!count || count >= sizeof(buf))
-		return -EINVAL;
-	if (copy_from_user(buf, ubuf, count))
-		return -EFAULT;
-
-	sa_uclamp_on = (buf[0] == '1');
-	pr_info("uclamp %s\n", sa_uclamp_on ? "on" : "off");
-	queue_work(sa_wq, &sa_sweep);
-	return count;
-}
-
-static const struct file_operations sa_uclamp_fops = {
-	.owner		= THIS_MODULE,
-	.open		= sa_uclamp_open,
-	.read		= seq_read,
-	.write		= sa_uclamp_write,
-	.llseek		= seq_lseek,
-	.release	= single_release,
-};
-
 /* ------------------------------------------------------------- 模块入口 */
 
 static int __init sa_init(void)
@@ -1516,8 +1442,6 @@ static int __init sa_init(void)
 	debugfs_create_file("scene", 0600, sa_debugfs, NULL, &sa_scene_fops);
 	debugfs_create_file("apply", 0200, sa_debugfs, NULL, &sa_apply_fops);
 	debugfs_create_file("dump", 0400, sa_debugfs, NULL, &sa_dump_fops);
-	debugfs_create_file("enable", 0600, sa_debugfs, NULL, &sa_enable_fops);
-	debugfs_create_file("uclamp", 0600, sa_debugfs, NULL, &sa_uclamp_fops);
 
 	/* 内建默认规则：开机即生效，不需要任何用户态配合 */
 	copy = kstrdup(sa_default_rules, GFP_KERNEL);
@@ -1574,7 +1498,7 @@ err_wq:
  * mod：用户态总开关  /sys/module/strelitzia_scheduling/parameters/enabled
  *   读：1 = 开，0 = 关；root 写 0 = 停用并把所有线程还原，写 1 = 重新启用
  *   开机参数 strelitzia_scheduling.enabled=0 可默认关闭（早于 sa_init 解析，
- *   这时只记下取值）。debugfs 的 enable 是同一个开关。
+ *   这时只记下取值）。
  */
 static int sa_enabled_param_set(const char *val, const struct kernel_param *kp)
 {
@@ -1602,6 +1526,39 @@ static const struct kernel_param_ops sa_enabled_param_ops = {
 };
 module_param_cb(enabled, &sa_enabled_param_ops, NULL, 0644);
 MODULE_PARM_DESC(enabled, "1 = per-thread affinity/uclamp rules active, 0 = off (all tasks restored)");
+
+/*
+ * mod：uclamp 开关  /sys/module/strelitzia_scheduling/parameters/uclamp
+ *   1 = 按规则的 u= 设 uclamp_min（默认），0 = 只设亲和性，已设的
+ *   uclamp_min 在随后的重扫里写回原值。开机参数 strelitzia_scheduling.uclamp=0。
+ *   （原来在 debugfs 的 uclamp；user 版系统默认不挂 debugfs。）
+ */
+static int sa_uclamp_param_set(const char *val, const struct kernel_param *kp)
+{
+	bool on;
+	int ret = kstrtobool(val, &on);
+
+	if (ret)
+		return ret;
+	WRITE_ONCE(sa_uclamp_on, on);
+	if (READ_ONCE(sa_inited)) {
+		pr_info("uclamp %s\n", on ? "on" : "off");
+		queue_work(sa_wq, &sa_sweep);
+	}
+	return 0;
+}
+
+static int sa_uclamp_param_get(char *buf, const struct kernel_param *kp)
+{
+	return sysfs_emit(buf, "%d\n", READ_ONCE(sa_uclamp_on) ? 1 : 0);
+}
+
+static const struct kernel_param_ops sa_uclamp_param_ops = {
+	.set	= sa_uclamp_param_set,
+	.get	= sa_uclamp_param_get,
+};
+module_param_cb(uclamp, &sa_uclamp_param_ops, NULL, 0644);
+MODULE_PARM_DESC(uclamp, "1 = also raise uclamp_min per rule, 0 = affinity only");
 
 /*
  * 刻意不提供 module_exit：restricted vendor hook 注册后无法反注册，
