@@ -30,7 +30,7 @@
 #include "blk-mq.h"
 #include "blk-mq-sched.h"
 
-#define ADIOS_VERSION "3.3.0+fg4"
+#define ADIOS_VERSION "3.3.0+fg5"
 
 /* Android / HyperOS I/O levels (StrelitziaApus, "+fg"):
  *
@@ -43,13 +43,16 @@
  * decided in the submitting task's context (->limit_depth() and
  * ->prepare_request()):
  * - IOPRIO_CLASS_RT -> 0, IOPRIO_CLASS_IDLE -> 4;
- * - kernel threads (writeback, kworkers) -> 2 (neutral);
+ * - kernel threads (writeback, kworkers) -> 2 (neutral), except reads
+ *   (not readahead) from workqueue workers -> 1: dm-verity hash reads and
+ *   loop workers serve a reader that is waiting;
  * - otherwise the task's cpuset name and then its blkio cgroup name are
  *   looked up in level_map (blkio wins: that is where HyperOS puts its
  *   explicit I/O decisions - vip/hipri/lowpri/limit, cf. blkio.cpq.level);
  *   unmapped names -> 2;
  * - binder passes the caller's scheduler priority to the thread serving
- *   it, so a task at nice <= inherit_nice is raised to at least level 1.
+ *   it, so an otherwise unclassified (level 2) task at nice <=
+ *   inherit_nice is raised to level 1; levels 3-4 stay.
  *
  * Per level:
  * - level_shift_us moves the deadline earlier (negative) or later
@@ -65,6 +68,16 @@
  * - bio merging takes the lock instead of giving up when it is busy;
  * - level 0-1 synchronous reads skip the batch queues (fg_bypass), at
  *   most fg_bypass_burst in a row before one batch request is dispatched.
+ *
+ * fg5 fixes:
+ * - bypassed reads queue per level, and the one due first (start time
+ *   plus its level's shift) goes: level 0 no longer waits behind level 1;
+ * - deadline groups live in the requests (no GFP_ATOMIC allocation that
+ *   could fail and lose a request);
+ * - the elevator's sync/async tiers use a flag, not the (level-shifted)
+ *   deadline;
+ * - the I/O priority class is read on insert: at ->prepare_request()
+ *   6.6 has not yet copied the bio's priority into the request.
  */
 
 /* Request Types:
@@ -302,7 +315,7 @@ struct adios_data {
 	struct list_head prio_queue[2];
 
 	// fg3: urgent synchronous reads bypassing the batch queues
-	struct list_head fg_queue;		// protected by pq_lock
+	struct list_head fg_queue[2];		// by level (0, 1); pq_lock
 	atomic_t fg_queued;
 	u32 fg_streak;		// bypasses in a row; approximate under races
 	u8  fg_bypass;
@@ -363,7 +376,6 @@ struct adios_data {
 
 	struct kmem_cache *rq_data_cache;
 	mempool_t *rq_data_pool;
-	struct kmem_cache *dl_group_pool;
 
 	// Android / HyperOS I/O levels
 	struct adios_level_map __rcu *level_map;
@@ -394,7 +406,9 @@ struct dl_group {
 
 // Structure to hold scheduler-specific data for each request
 struct adios_rq_data {
-	struct list_head *dl_group;
+	/* fg5: storage for the deadline group this request created; see
+	 * add_to_dl_tree(). Never allocated, so inserting cannot fail. */
+	struct dl_group grp;
 	struct list_head dl_node;
 
 	struct request *rq;
@@ -402,6 +416,8 @@ struct adios_rq_data {
 	u64 pred_lat;
 	u32 block_size;
 	bool managed;
+	bool on_dl_tree;
+	bool async_tier;	// fg5: Tier-3 (asynchronous), set on insert
 	u8  level;	// Android / HyperOS I/O level (see "+fg" above)
 } __attribute__((aligned(64)));
 
@@ -816,6 +832,30 @@ static inline u32 eval_this_adios_state(u32 state, u32 shift)
 static inline u32 eval_adios_state(struct adios_data *ad, u32 shift)
 { return eval_this_adios_state(get_adios_state(ad), shift); }
 
+// Deadline tree key of a request in the tree: its quantized deadline
+static inline u64 adios_dl_key(struct adios_rq_data *rd) {
+	return rd->deadline & ~((1ULL << ADIOS_QUANTUM_SHIFT) - 1);
+}
+
+// The group with tree key @key, or NULL
+static struct dl_group *adios_find_dl_group(
+		struct rb_root_cached *root, u64 key) {
+	struct rb_node *n = root->rb_root.rb_node;
+
+	while (n) {
+		struct dl_group *dlg = rb_entry(n, struct dl_group, node);
+		s64 diff = key - dlg->deadline;
+
+		if (diff < 0)
+			n = n->rb_left;
+		else if (diff > 0)
+			n = n->rb_right;
+		else
+			return dlg;
+	}
+	return NULL;
+}
+
 // Add a request to the deadline-sorted red-black tree
 static void add_to_dl_tree(
 		struct adios_data *ad, bool dl_idx, struct request *rq) {
@@ -827,6 +867,10 @@ static void add_to_dl_tree(
 	u64 deadline;
 	bool was_empty = RB_EMPTY_ROOT(&root->rb_root);
 
+	/* fg5: remember the tier; the level shift below moves synchronous
+	 * deadlines too, so "deadline != start time" no longer tells it */
+	rd->async_tier = !(rq->cmd_flags & REQ_SYNC);
+
 	/* Tier-2: Synchronous Requests
 	 * - Needs to be FIFO within a same optype
 	 * - Relaxed order between different optypes
@@ -835,7 +879,7 @@ static void add_to_dl_tree(
 
 	/* Tier-3: Aynchronous Requests
 	 * - Can be reordered and delayed freely */
-	if (!(rq->cmd_flags & REQ_SYNC)) {
+	if (rd->async_tier) {
 		rd->deadline += ad->latency_target[adios_optype(rq)];
 		if (!compliant(ad, ADIOS_CF_FIXORDER))
 			rd->deadline += rd->pred_lat;
@@ -853,7 +897,7 @@ static void add_to_dl_tree(
 	}
 
 	// Now quantize the deadline (-> dlg->deadline == RB-Tree key)
-	deadline = rd->deadline & ~((1ULL << ADIOS_QUANTUM_SHIFT) - 1);
+	deadline = adios_dl_key(rd);
 
 	while (*link) {
 		dlg = rb_entry(*link, struct dl_group, node);
@@ -870,19 +914,22 @@ static void add_to_dl_tree(
 		}
 	}
 
-	dlg = rb_entry_safe(parent, struct dl_group, node);
-	if (!dlg || dlg->deadline != deadline) {
-		dlg = kmem_cache_zalloc(ad->dl_group_pool, GFP_ATOMIC);
-		if (!dlg)
-			return;
-		dlg->deadline = deadline;
-		INIT_LIST_HEAD(&dlg->rqs);
-		rb_link_node(&dlg->node, parent, link);
-		rb_insert_color_cached(&dlg->node, root, leftmost);
-	}
+	/*
+	 * fg5: a new group lives in this request's own adios_rq_data, so no
+	 * allocation can fail here (upstream's GFP_ATOMIC kmem_cache_zalloc()
+	 * dropped the request on failure: never dispatched, its I/O hung).
+	 * The storage is free: a request's grp only ever holds the group the
+	 * request itself is in, and del_from_dl_tree() moves it to another
+	 * member before the request leaves.
+	 */
+	dlg = &rd->grp;
+	dlg->deadline = deadline;
+	INIT_LIST_HEAD(&dlg->rqs);
+	rb_link_node(&dlg->node, parent, link);
+	rb_insert_color_cached(&dlg->node, root, leftmost);
 found:
 	list_add_tail(&rd->dl_node, &dlg->rqs);
-	rd->dl_group = &dlg->rqs;
+	rd->on_dl_tree = true;
 
 	if (was_empty)
 		set_adios_state(ad, ADIOS_STATE_DL, dl_idx, true);
@@ -893,14 +940,24 @@ static void del_from_dl_tree(
 		struct adios_data *ad, bool dl_idx, struct request *rq) {
 	struct rb_root_cached *root = &ad->dl_tree[dl_idx];
 	struct adios_rq_data *rd = get_rq_data(rq);
-	struct dl_group *dlg = container_of(rd->dl_group, struct dl_group, rqs);
+	struct dl_group *dlg = adios_find_dl_group(root, adios_dl_key(rd));
 
+	if (WARN_ON_ONCE(!dlg))
+		return;
 	list_del_init(&rd->dl_node);
 	if (list_empty(&dlg->rqs)) {
 		rb_erase_cached(&dlg->node, root);
-		kmem_cache_free(ad->dl_group_pool, dlg);
+	} else if (dlg == &rd->grp) {
+		/* fg5: the group lives in this request: move it to a member */
+		struct adios_rq_data *nrd = list_first_entry(&dlg->rqs,
+				struct adios_rq_data, dl_node);
+		struct dl_group *ng = &nrd->grp;
+
+		ng->deadline = dlg->deadline;
+		rb_replace_node_cached(&dlg->node, &ng->node, root);
+		list_replace_init(&dlg->rqs, &ng->rqs);
 	}
-	rd->dl_group = NULL;
+	rd->on_dl_tree = false;
 
 	if (RB_EMPTY_ROOT(&ad->dl_tree[dl_idx].rb_root))
 		set_adios_state(ad, ADIOS_STATE_DL, dl_idx, false);
@@ -915,7 +972,7 @@ static void remove_request(struct adios_data *ad, struct request *rq) {
 	list_del_init(&rq->queuelist);
 
 	// We might not be on the rbtree, if we are doing an insert merge
-	if (rd->dl_group)
+	if (rd->on_dl_tree)
 		del_from_dl_tree(ad, dl_idx, rq);
 
 	elv_rqhash_del(q, rq);
@@ -1048,7 +1105,7 @@ static u32 (*adios_xr_get_qos(struct adios_data *ad))(struct task_struct *) {
  * Called in the submitting task's context. @stats: count promotions.
  */
 static u8 adios_current_level(struct adios_data *ad, unsigned short ioprio,
-			      bool stats) {
+			      blk_opf_t opf, bool stats) {
 	const struct adios_level_map *m;
 	u16 class = IOPRIO_PRIO_CLASS(ioprio);
 	int level = ADIOS_LEVEL_DEFAULT, l;
@@ -1057,9 +1114,20 @@ static u8 adios_current_level(struct adios_data *ad, unsigned short ioprio,
 		return 0;
 	if (class == IOPRIO_CLASS_IDLE)
 		return ADIOS_LEVELS - 1;
-	/* writeback, kworkers etc. act on behalf of everyone */
-	if (current->flags & PF_KTHREAD)
+	/*
+	 * Kernel threads act on behalf of everyone: neutral. fg5: except
+	 * reads from workqueue workers, which someone is waiting for -
+	 * dm-verity's hash reads (kverityd, the busiest reader on piano)
+	 * hold up every read from a verified partition that misses the hash
+	 * cache, loop workers serve reads from loop-mounted images. At 2
+	 * they waited behind the batch while the read they gate was urgent.
+	 */
+	if (current->flags & PF_KTHREAD) {
+		if ((current->flags & PF_WQ_WORKER) &&
+		    (opf & REQ_OP_MASK) == REQ_OP_READ && !(opf & REQ_RAHEAD))
+			return 1;
 		return ADIOS_LEVEL_DEFAULT;
+	}
 
 	rcu_read_lock();
 	m = rcu_dereference(ad->level_map);
@@ -1094,8 +1162,12 @@ static u8 adios_current_level(struct adios_data *ad, unsigned short ioprio,
 		}
 	}
 
-	/* binder hands the caller's scheduler priority to the serving thread */
-	if (level > 1 && task_nice(current) <= READ_ONCE(ad->inherit_nice))
+	/* binder hands the caller's scheduler priority to the serving thread.
+	 * fg5: only for unclassified tasks (level 2); levels 3-4 are an
+	 * explicit HyperOS background decision, which a high-priority
+	 * thread in a background app (114 on piano) must not undo. */
+	if (level == ADIOS_LEVEL_DEFAULT &&
+	    task_nice(current) <= READ_ONCE(ad->inherit_nice))
 		level = 1;
 
 	return level;
@@ -1123,7 +1195,7 @@ static void adios_limit_depth(blk_opf_t opf, struct blk_mq_alloc_data *data) {
 	struct adios_data *ad = data->q->elevator->elevator_data;
 	const unsigned int nrr = data->q->nr_requests;
 	unsigned int depth = nrr;
-	u8 level = adios_current_level(ad, get_current_ioprio(), false);
+	u8 level = adios_current_level(ad, get_current_ioprio(), opf, false);
 	u8 pct = READ_ONCE(ad->level_depth_pct[level]);
 
 	if (pct < 100)
@@ -1182,6 +1254,8 @@ static void adios_request_merged(struct request_queue *q, struct request *req,
 	bool dl_idx = adios_optype_not_read(req);
 	struct adios_data *ad = q->elevator->elevator_data;
 
+	if (WARN_ON_ONCE(!get_rq_data(req)->on_dl_tree))
+		return;
 	// Reposition request in the deadline-sorted tree
 	del_from_dl_tree(ad, dl_idx, req);
 	adios_refresh_rq_size(ad, req);
@@ -1202,7 +1276,7 @@ static void adios_merged_requests(struct request_queue *q, struct request *req,
 	/* @req absorbed @next: refresh its size and deadline position. Only
 	 * while it is in the deadline tree; once batched it counts as in
 	 * flight and completion must subtract the pred_lat it was added with. */
-	if (rd->dl_group) {
+	if (rd->on_dl_tree) {
 		bool dl_idx = adios_optype_not_read(req);
 
 		del_from_dl_tree(ad, dl_idx, req);
@@ -1282,10 +1356,26 @@ static void insert_to_fg_queue(struct adios_data *ad, struct request *rq) {
 
 	atomic64_add(ifr.scalar, &ad->in_flight_rqs.atomic);
 	scoped_guard(spinlock_irqsave, &ad->pq_lock) {
-		list_add_tail(&rq->queuelist, &ad->fg_queue);
+		/* fg5: one queue per level, see dispatch_from_fg() */
+		list_add_tail(&rq->queuelist, &ad->fg_queue[!!rd->level]);
 		atomic_inc(&ad->fg_queued);
 	}
 	atomic64_inc(&ad->fg_bypassed);
+}
+
+/*
+ * fg5: apply the request's I/O priority class, valid from insert on (see
+ * adios_prepare_request()), and count the request in level_stats.
+ */
+static void adios_settle_level(struct adios_data *ad,
+			       struct adios_rq_data *rd, struct request *rq) {
+	u16 class = IOPRIO_PRIO_CLASS(req_get_ioprio(rq));
+
+	if (class == IOPRIO_CLASS_RT)
+		rd->level = 0;
+	else if (class == IOPRIO_CLASS_IDLE)
+		rd->level = ADIOS_LEVELS - 1;
+	atomic64_inc(&ad->level_rqs[rd->level]);
 }
 
 // Insert a request into the scheduler (after Read & Write models stabilized)
@@ -1297,6 +1387,7 @@ static void insert_request_post_stability(struct blk_mq_hw_ctx *hctx,
 	u8 optype = adios_optype(rq);
 
 	rd->managed = true;
+	adios_settle_level(ad, rd, rq);
 	rd->block_size = blk_rq_bytes(rq);
 	rd->pred_lat =
 		latency_model_predict(&ad->latency_model[optype], rd->block_size);
@@ -1334,6 +1425,7 @@ static void insert_request_pre_stability(struct blk_mq_hw_ctx *hctx,
 	bool stable = false;
 
 	rd->managed = true;
+	adios_settle_level(ad, rd, rq);
 	rd->block_size = blk_rq_bytes(rq);
 	rd->pred_lat =
 		latency_model_predict(&ad->latency_model[optype], rd->block_size);
@@ -1408,8 +1500,16 @@ static void adios_prepare_request(struct request *rq) {
 	memset(rd, 0, sizeof(*rd));
 	rd->rq = rq;
 	/* runs in the submitting task's context */
-	rd->level = adios_current_level(ad, req_get_ioprio(rq), true);
-	atomic64_inc(&ad->level_rqs[rd->level]);
+	/*
+	 * fg5: 6.6 calls ->prepare_request() before blk_rq_bio_prep() sets
+	 * rq->ioprio, so it still holds the priority of whatever used this
+	 * request struct before: a normal read could inherit a stale RT
+	 * class (level 0), an RT read the previous user's level. Decide the
+	 * task and cgroup part here and the I/O priority class on insert,
+	 * see adios_settle_level(). (rq->cmd_flags is already the bio's.)
+	 */
+	rd->level = adios_current_level(ad,
+			IOPRIO_PRIO_VALUE(IOPRIO_CLASS_NONE, 0), rq->cmd_flags, true);
 	rq->elv.priv[0] = rd;
 }
 
@@ -1538,7 +1638,7 @@ static bool fill_batch_queues(struct adios_data *ad, u64 tpl) {
 
 		// Add request to the corresponding batch queue
 		dest_idx = (bq_batch_order == ADIOS_BO_OPTYPE || optype == ADIOS_OTHER)?
-			optype : !!(rd->deadline != rq->start_time_ns);
+			optype : rd->async_tier;
 		dest_q = &ad->batch_queue[page][dest_idx];
 		list_add_tail(&rq->queuelist, dest_q);
 		ad->bq_state[page] |= 1U << dest_idx;
@@ -1693,7 +1793,19 @@ static struct request *dispatch_from_pq(struct adios_data *ad) {
 }
 
 
-// fg3: take the oldest urgent read, if any
+// fg5: the time an fg read is due: its start moved by its level's shift
+static inline s64 adios_fg_due(struct adios_data *ad, struct request *rq) {
+	return (s64)rq->start_time_ns +
+		READ_ONCE(ad->level_shift[get_rq_data(rq)->level]);
+}
+
+/*
+ * fg3: take the most urgent read, if any. fg5: level 0 and 1 reads are in
+ * separate FIFOs; the head that is due first goes, with the same level
+ * shifts as the deadline tree (defaults: level 0 is 2 ms ahead of level
+ * 1). One FIFO for both had the app on screen (0.5% of requests on piano)
+ * wait behind every level 1 read (94%).
+ */
 static struct request *dispatch_from_fg(struct adios_data *ad) {
 	struct request *rq = NULL;
 
@@ -1701,8 +1813,14 @@ static struct request *dispatch_from_fg(struct adios_data *ad) {
 		return NULL;
 
 	scoped_guard(spinlock_irqsave, &ad->pq_lock) {
-		rq = list_first_entry_or_null(&ad->fg_queue,
-					      struct request, queuelist);
+		struct request *r0 = list_first_entry_or_null(&ad->fg_queue[0],
+					struct request, queuelist);
+		struct request *r1 = list_first_entry_or_null(&ad->fg_queue[1],
+					struct request, queuelist);
+
+		rq = r0;
+		if (!r0 || (r1 && adios_fg_due(ad, r1) < adios_fg_due(ad, r0)))
+			rq = r1;
 		if (rq) {
 			list_del_init(&rq->queuelist);
 			atomic_dec(&ad->fg_queued);
@@ -1912,18 +2030,11 @@ static int adios_init_sched(struct request_queue *q, struct elevator_type *e) {
 		goto destroy_rq_data_cache;
 	}
 
-	/* Create a memory pool for dl_group */
-	ad->dl_group_pool = kmem_cache_create("dl_group_pool",
-						sizeof(struct dl_group),
-						0, SLAB_HWCACHE_ALIGN, NULL);
-	if (!ad->dl_group_pool) {
-		pr_err("adios: Failed to create dl_group_pool\n");
-		goto destroy_rq_data_pool;
-	}
 
 	for (int i = 0; i < ADIOS_PQ_LEVELS; i++)
 		INIT_LIST_HEAD(&ad->prio_queue[i]);
-	INIT_LIST_HEAD(&ad->fg_queue);
+	INIT_LIST_HEAD(&ad->fg_queue[0]);
+	INIT_LIST_HEAD(&ad->fg_queue[1]);
 	atomic_set(&ad->fg_queued, 0);
 	atomic64_set(&ad->fg_bypassed, 0);
 	atomic64_set(&ad->last_completed_ns, 0);
@@ -1941,7 +2052,7 @@ static int adios_init_sched(struct request_queue *q, struct elevator_type *e) {
 	ad->aggr_buckets = kzalloc(sizeof(*ad->aggr_buckets), GFP_KERNEL);
 	if (!ad->aggr_buckets) {
 		pr_err("adios: Failed to allocate aggregation buckets\n");
-		goto destroy_dl_group_pool;
+		goto destroy_rq_data_pool;
 	}
 
 	ad->pcpu_completion = alloc_percpu(struct adios_pcpu_completion);
@@ -2068,8 +2179,6 @@ free_buckets:
 	free_percpu(ad->pcpu_completion);
 free_aggr_buckets:
 	kfree(ad->aggr_buckets);
-destroy_dl_group_pool:
-	kmem_cache_destroy(ad->dl_group_pool);
 destroy_rq_data_pool:
 	mempool_destroy(ad->rq_data_pool);
 destroy_rq_data_cache:
@@ -2089,7 +2198,8 @@ static void adios_exit_sched(struct elevator_queue *e) {
 
 	for (int i = 0; i < 2; i++)
 		WARN_ON_ONCE(!list_empty(&ad->prio_queue[i]));
-	WARN_ON_ONCE(!list_empty(&ad->fg_queue));
+	WARN_ON_ONCE(!list_empty(&ad->fg_queue[0]));
+	WARN_ON_ONCE(!list_empty(&ad->fg_queue[1]));
 
 	for (u8 i = 0; i < ADIOS_OPTYPES; i++) {
 		struct latency_model *model = &ad->latency_model[i];
@@ -2112,9 +2222,6 @@ static void adios_exit_sched(struct elevator_queue *e) {
 
 	mempool_destroy(ad->rq_data_pool);
 	kmem_cache_destroy(ad->rq_data_cache);
-
-	if (ad->dl_group_pool)
-		kmem_cache_destroy(ad->dl_group_pool);
 
 	blk_stat_disable_accounting(ad->queue);
 
