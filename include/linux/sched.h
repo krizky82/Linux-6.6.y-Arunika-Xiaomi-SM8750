@@ -527,11 +527,26 @@ struct sched_statistics {
 } ____cacheline_aligned;
 
 #ifdef CONFIG_SCHED_BORE
-struct sched_burst_cache {
-	u8				score;
-	u32				count;
-	u64				timestamp;
-	spinlock_t			lock;
+/*
+ * BORE 7.0 burst cache: penalty plus a coarse timestamp packed in one u64,
+ * read and written locklessly (READ_ONCE/WRITE_ONCE of .value).
+ */
+#define BORE_BC_TIMESTAMP_SHIFT 16
+
+struct bore_bc {
+	union {
+		struct {
+			u64		timestamp:	48;
+			u64		penalty:	16;
+		};
+		u64			value;
+	};
+};
+
+/* Per-task subtree/thread-group caches, allocated beside the task */
+struct bore_caches {
+	struct bore_bc			subtree;
+	struct bore_bc			group;
 };
 #endif // CONFIG_SCHED_BORE
 
@@ -587,6 +602,12 @@ struct sched_entity {
 	 * child/group burst cache（26B）体积超标，改为旁路分配，指针存 reserved3。
 	 * reserved4 存 sleep credit 的入睡时间戳（BORE 7.0.0 的 credit_sleep），
 	 * 至此 4 个槽全部用完。
+	 *
+	 * BORE 7.0: reserved2 holds the three 16-bit penalties (fixed point,
+	 * score = penalty >> 8) plus two flag bytes. stop_update and
+	 * rel_deadline change under the rq lock and share a byte; futex_waiting
+	 * is written by the task itself without the rq lock, so it gets its own
+	 * byte. reserved3 points at struct bore_caches.
 	 */
 	union {
 		u64 android_kabi_reserved1;
@@ -595,17 +616,17 @@ struct sched_entity {
 	union {
 		u64 android_kabi_reserved2;
 		struct {
-			u8 prev_burst_penalty;
-			u8 curr_burst_penalty;
-			u8 burst_penalty;
-			u8 burst_score;
-			u8 rel_deadline;
-			u8 __kabi_pad[3];
-		} burst;
+			u16 prev_penalty;
+			u16 curr_penalty;
+			u16 penalty;
+			u8  stop_update:	1;
+			u8  rel_deadline:	1;
+			u8  futex_waiting;
+		} bore;
 	};
 	union {
 		u64 android_kabi_reserved3;
-		void *burst_cache;
+		struct bore_caches *bore_caches;
 	};
 	union {
 		u64 android_kabi_reserved4;

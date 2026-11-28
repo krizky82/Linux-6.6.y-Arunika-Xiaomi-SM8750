@@ -797,7 +797,8 @@ static s64 entity_lag(u64 avruntime, struct sched_entity *se)
 	vlag = avruntime - se->vruntime;
 	limit = calc_delta_fair(max_t(u64, 2*se->slice, TICK_NSEC), se);
 #ifdef CONFIG_SCHED_BORE
-	limit >>= !!sched_bore;
+	if (static_branch_likely(&sched_bore_key))
+		limit >>= 1;
 #endif // CONFIG_SCHED_BORE
 
 	return clamp(vlag, -limit, limit);
@@ -1021,12 +1022,21 @@ static struct sched_entity *pick_eevdf(struct cfs_rq *cfs_rq)
 	 * Once selected, run a task until it either becomes non-eligible or
 	 * until it gets a new slice. See set_protect_slice().
 	 */
-	if (sched_feat(RUN_TO_PARITY) && curr && protect_slice(curr))
+	if (sched_feat(RUN_TO_PARITY) && curr && protect_slice(curr)) {
 #ifdef CONFIG_SCHED_BORE
-		if (!(likely(sched_bore) && likely(sched_burst_parity_threshold) &&
-			sched_burst_parity_threshold < cfs_rq->nr_running))
+		/*
+		 * BORE 7.0: protect the slice per sched_burst_protect_slice_lv,
+		 * and never for a task about to wait on a futex.
+		 */
+		if (static_branch_likely(&sched_bore_key)) {
+			if ((static_branch_likely(&sched_burst_protect_slice_cond_key) ||
+			     static_branch_unlikely(&sched_burst_protect_slice_prefer_key)) &&
+			    (!entity_is_task(curr) || !task_of(curr)->se.bore.futex_waiting))
+				return curr;
+		} else
 #endif // CONFIG_SCHED_BORE
-		return curr;
+			return curr;
+	}
 
 	/* Pick the leftmost entity if it's eligible */
 	if (se && entity_eligible(cfs_rq, se)) {
@@ -1288,10 +1298,8 @@ static void update_curr(struct cfs_rq *cfs_rq)
 
 #ifdef CONFIG_SCHED_BORE
 	/* code002: sched_bore=0（默认）时零开销，不做任何 burst 状态维护 */
-	if (likely(sched_bore)) {
-		curr->burst_time += delta_exec;
-		update_burst_penalty(curr);
-	}
+	if (static_branch_likely(&sched_bore_key) && entity_is_task(curr))
+		update_curr_bore(task_of(curr), delta_exec);
 #endif // CONFIG_SCHED_BORE
 	curr->vruntime += calc_delta_fair(delta_exec, curr);
 	update_deadline(cfs_rq, curr);
@@ -5338,15 +5346,19 @@ place_entity(struct cfs_rq *cfs_rq, struct sched_entity *se, int flags)
 	se->vruntime = vruntime - lag;
 
 #ifdef CONFIG_SCHED_BORE
-	if (likely(sched_bore) && se->burst.rel_deadline) {
+	if (static_branch_likely(&sched_bore_key) && se->bore.rel_deadline) {
 		se->deadline += se->vruntime;
-		se->burst.rel_deadline = 0;
+		se->bore.rel_deadline = 0;
 		return;
 	}
-#endif
-#ifdef CONFIG_SCHED_BORE
-	else if (likely(sched_bore))
-		vslice >>= !!(flags & sched_deadline_boost_mask);
+	/* BORE 7.0: a task woken from a futex wait is due at once */
+	if (static_branch_likely(&sched_bore_key) && entity_is_task(se) &&
+	    se->bore.futex_waiting) {
+		vslice = 0;
+		goto vslice_found;
+	}
+	if (static_branch_likely(&sched_bore_key))
+		vslice >>= !!(flags & (ENQUEUE_INITIAL | ENQUEUE_WAKEUP));
 	else
 #endif // CONFIG_SCHED_BORE
 	/*
@@ -5357,15 +5369,19 @@ place_entity(struct cfs_rq *cfs_rq, struct sched_entity *se, int flags)
 	if (sched_feat(PLACE_DEADLINE_INITIAL) && (flags & ENQUEUE_INITIAL))
 		vslice /= 2;
 
+#ifdef CONFIG_SCHED_BORE
+vslice_found:
+#endif // CONFIG_SCHED_BORE
 	/*
 	 * EEVDF: vd_i = ve_i + r_i/w_i
 	 */
 	se->deadline = se->vruntime + vslice;
 #ifdef CONFIG_SCHED_BORE
 	/* Sleep credit: a woken sleeper gets an earlier deadline (BORE 7.0.0) */
-	if (likely(sched_bore) && sched_credit_cap_us &&
+	if (static_branch_likely(&sched_bore_key) &&
+	    static_branch_unlikely(&sched_credit_key) &&
 	    entity_is_task(se) && (flags & ENQUEUE_WAKEUP)) {
-		u64 credit = bore_credit_ns(se, rq_clock(rq_of(cfs_rq)));
+		u64 credit = bore_credit_ns(task_of(se));
 
 		if (credit && se->deadline > credit)
 			se->deadline -= credit;
@@ -5500,8 +5516,8 @@ dequeue_entity(struct cfs_rq *cfs_rq, struct sched_entity *se, int flags)
 	if (!sleep) {
 		se->deadline -= se->vruntime;
 #ifdef CONFIG_SCHED_BORE
-		if (likely(sched_bore))
-			se->burst.rel_deadline = 1;
+		if (static_branch_likely(&sched_bore_key))
+			se->bore.rel_deadline = 1;
 #endif
 	}
 
@@ -6980,12 +6996,12 @@ static void dequeue_task_fair(struct rq *rq, struct task_struct *p, int flags)
 
 	util_est_dequeue(&rq->cfs, p);
 #ifdef CONFIG_SCHED_BORE
-	if (likely(sched_bore) && task_sleep) {
+	if (static_branch_likely(&sched_bore_key) && task_sleep) {
 		cfs_rq = cfs_rq_of(se);
 		if (cfs_rq->curr == se)
 			update_curr(cfs_rq);
-		restart_burst(se);
-		bore_note_sleep(se, rq_clock(rq));
+		bore_note_sleep(p, rq_clock(rq));
+		restart_burst_bore(p);
 	}
 #endif // CONFIG_SCHED_BORE
 
@@ -8475,6 +8491,41 @@ static void set_next_buddy(struct sched_entity *se)
 /*
  * Preempt the current task with a newly woken task if needed:
  */
+#ifdef CONFIG_SCHED_BORE
+/*
+ * BORE 7.0: a waking entity that is eligible and at least as heavy as curr
+ * (curr's BORE score is worse or equal) may end curr's slice protection.
+ */
+static inline bool do_preempt_weight(struct cfs_rq *cfs_rq,
+				     struct sched_entity *pse, struct sched_entity *se)
+{
+	if (!sched_feat(RUN_TO_PARITY))
+		return false;
+
+	if (!static_branch_likely(&sched_bore_key))
+		return false;
+
+	if (!static_branch_likely(&sched_burst_protect_slice_cond_key))
+		return false;
+
+	if (static_branch_unlikely(&sched_burst_protect_slice_prefer_key)
+			? (pse->load.weight <= se->load.weight)
+			: (pse->load.weight <  se->load.weight))
+		return false;
+
+	if (!entity_eligible(cfs_rq, pse))
+		return false;
+
+	if (entity_before(pse, se))
+		return true;
+
+	if (!entity_eligible(cfs_rq, se))
+		return true;
+
+	return false;
+}
+#endif /* CONFIG_SCHED_BORE */
+
 static void check_preempt_wakeup(struct rq *rq, struct task_struct *p, int wake_flags)
 {
 	struct task_struct *curr = rq->curr;
@@ -8558,6 +8609,12 @@ static void check_preempt_wakeup(struct rq *rq, struct task_struct *p, int wake_
 		goto preempt;
 	if (ignore)
 		return;
+
+#ifdef CONFIG_SCHED_BORE
+	/* BORE 7.0: let an eligible, heavier (less bursty) wakee end curr's protection */
+	if (do_preempt_weight(cfs_rq, pse, se))
+		cancel_protect_slice(se);
+#endif // CONFIG_SCHED_BORE
 
 	/*
 	 * XXX pick_eevdf(cfs_rq) != se ?
@@ -8802,8 +8859,8 @@ static void yield_task_fair(struct rq *rq)
 	 */
 	update_curr(cfs_rq);
 #ifdef CONFIG_SCHED_BORE
-	if (likely(sched_bore))
-		restart_burst_rescale_deadline(se);
+	if (static_branch_likely(&sched_bore_key))
+		restart_burst_rescale_deadline_bore(curr);
 	if (unlikely(rq->nr_running == 1))
 		return;
 
@@ -12963,10 +13020,6 @@ static void task_fork_fair(struct task_struct *p)
 	curr = cfs_rq->curr;
 	if (curr)
 		update_curr(cfs_rq);
-#ifdef CONFIG_SCHED_BORE
-	if (likely(sched_bore))
-		update_burst_score(se);
-#endif // CONFIG_SCHED_BORE
 	place_entity(cfs_rq, se, ENQUEUE_INITIAL);
 	rq_unlock(rq, &rf);
 }
@@ -13080,8 +13133,7 @@ static void attach_task_cfs_rq(struct task_struct *p)
 static void switched_from_fair(struct rq *rq, struct task_struct *p)
 {
 #ifdef CONFIG_SCHED_BORE
-	p->se.burst.rel_deadline = 0;
-	reset_task_bore(p);
+	reset_task_bore(p);	/* also clears rel_deadline */
 #endif // CONFIG_SCHED_BORE
 	detach_task_cfs_rq(p);
 }

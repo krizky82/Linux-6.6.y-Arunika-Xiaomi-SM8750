@@ -1193,7 +1193,7 @@ static struct task_struct *dup_task_struct(struct task_struct *orig, int node)
 
 #ifdef CONFIG_SCHED_BORE
 	/* The parent's burst cache pointer was copied; the child gets its own. */
-	tsk->se.burst_cache = NULL;
+	tsk->se.bore_caches = NULL;
 #endif
 
 #if defined(CONFIG_SYSVIPC) && defined(CONFIG_ANDROID_KABI_RESERVE)
@@ -2767,7 +2767,7 @@ __latent_entropy struct task_struct *copy_process(
 
 #ifdef CONFIG_SCHED_BORE
 	if (likely(p->pid))
-		sched_clone_bore(p, current, clone_flags, p->start_time);
+		task_fork_bore(p, current, clone_flags, p->start_time);
 #endif // CONFIG_SCHED_BORE
 
 	/*

@@ -50,6 +50,10 @@
 
 #include <asm/switch_to.h>
 
+#ifdef CONFIG_SCHED_BORE
+#include <linux/sched/bore.h>
+#endif /* CONFIG_SCHED_BORE */
+
 #include "sched.h"
 #include "sched-pelt.h"
 #include "stats.h"
