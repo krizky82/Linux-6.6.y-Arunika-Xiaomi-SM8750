@@ -35,14 +35,29 @@
 #include <linux/part_stat.h>
 #include <linux/kernel_read_file.h>
 
+#include <linux/memcontrol.h>
+#include <linux/miscdevice.h>
+
 #include "zram_drv.h"
 #include "zram_ioctl.h"
+#ifdef CONFIG_XRING_ZRAM_MEMCG
+#include "internal.h"
+#endif
 
+#ifdef CONFIG_XRING_ZRAM_MEMCG
+/* shared with the zgroup ioctls in zgroup_wb.c */
+DEFINE_IDR(zram_index_idr);
+DEFINE_MUTEX(zram_index_mutex);
+#else
 static DEFINE_IDR(zram_index_idr);
 /* idr index must be protected */
 static DEFINE_MUTEX(zram_index_mutex);
+#endif
 
 static int zram_major;
+#ifdef CONFIG_XRING_ZRAM_MEMCG
+static bool xring_ready;
+#endif
 static const char *default_compressor = CONFIG_ZRAM_DEF_COMP;
 
 /* Module params (documentation at end) */
@@ -59,21 +74,6 @@ static void zram_free_page(struct zram *zram, size_t index);
 static int zram_read_page(struct zram *zram, struct page *page, u32 index,
 			  struct bio *parent);
 
-static int zram_slot_trylock(struct zram *zram, u32 index)
-{
-	return spin_trylock(&zram->table[index].lock);
-}
-
-static void zram_slot_lock(struct zram *zram, u32 index)
-{
-	spin_lock(&zram->table[index].lock);
-}
-
-static void zram_slot_unlock(struct zram *zram, u32 index)
-{
-	spin_unlock(&zram->table[index].lock);
-}
-
 bool init_done(struct zram *zram)
 {
 	return zram->disksize;
@@ -82,35 +82,6 @@ bool init_done(struct zram *zram)
 static inline struct zram *dev_to_zram(struct device *dev)
 {
 	return (struct zram *)dev_to_disk(dev)->private_data;
-}
-
-static unsigned long zram_get_handle(struct zram *zram, u32 index)
-{
-	return zram->table[index].handle;
-}
-
-static void zram_set_handle(struct zram *zram, u32 index, unsigned long handle)
-{
-	zram->table[index].handle = handle;
-}
-
-/* flag operations require table entry bit_spin_lock() being held */
-static bool zram_test_flag(struct zram *zram, u32 index,
-			enum zram_pageflags flag)
-{
-	return zram->table[index].flags & BIT(flag);
-}
-
-static void zram_set_flag(struct zram *zram, u32 index,
-			enum zram_pageflags flag)
-{
-	zram->table[index].flags |= BIT(flag);
-}
-
-static void zram_clear_flag(struct zram *zram, u32 index,
-			enum zram_pageflags flag)
-{
-	zram->table[index].flags &= ~BIT(flag);
 }
 
 static inline void zram_set_element(struct zram *zram, u32 index,
@@ -124,24 +95,27 @@ static unsigned long zram_get_element(struct zram *zram, u32 index)
 	return zram->table[index].element;
 }
 
-static size_t zram_get_obj_size(struct zram *zram, u32 index)
+/*
+ * Slot owned by the X-Ring zgroup writeback: its handle is an offset on the
+ * zgroup backing device (ZRAM_GROUP_WB) or it is being read back
+ * (ZRAM_GROUP_FAULT). zram's own post-processing must leave it alone.
+ */
+static inline bool zram_slot_in_zgroup_wb(struct zram *zram, u32 index)
 {
-	return zram->table[index].flags & (BIT(ZRAM_FLAG_SHIFT) - 1);
-}
-
-static void zram_set_obj_size(struct zram *zram,
-					u32 index, size_t size)
-{
-	unsigned long flags = zram->table[index].flags >> ZRAM_FLAG_SHIFT;
-
-	zram->table[index].flags = (flags << ZRAM_FLAG_SHIFT) | size;
+#ifdef CONFIG_XRING_ZRAM_MEMCG_WRITEBACK
+	return zram_test_flag(zram, index, ZRAM_GROUP_WB) ||
+	       zram_test_flag(zram, index, ZRAM_GROUP_FAULT);
+#else
+	return false;
+#endif
 }
 
 static inline bool zram_allocated(struct zram *zram, u32 index)
 {
 	return zram_get_obj_size(zram, index) ||
 			zram_test_flag(zram, index, ZRAM_SAME) ||
-			zram_test_flag(zram, index, ZRAM_WB);
+			zram_test_flag(zram, index, ZRAM_WB) ||
+			zram_slot_in_zgroup_wb(zram, index);
 }
 
 #if PAGE_SIZE != 4096
@@ -399,7 +373,8 @@ static void mark_idle(struct zram *zram, ktime_t cutoff)
 		zram_slot_lock(zram, index);
 		if (!zram_allocated(zram, index) ||
 		    zram_test_flag(zram, index, ZRAM_WB) ||
-		    zram_test_flag(zram, index, ZRAM_SAME)) {
+		    zram_test_flag(zram, index, ZRAM_SAME) ||
+		    zram_slot_in_zgroup_wb(zram, index)) {
 			zram_slot_unlock(zram, index);
 			continue;
 		}
@@ -874,7 +849,8 @@ int scan_slots_for_writeback(struct zram *zram, u32 mode,
 			goto next;
 
 		if (zram_test_flag(zram, index, ZRAM_WB) ||
-		    zram_test_flag(zram, index, ZRAM_SAME))
+		    zram_test_flag(zram, index, ZRAM_SAME) ||
+		    zram_slot_in_zgroup_wb(zram, index))
 			goto next;
 
 		if (mode & IDLE_WRITEBACK &&
@@ -1584,9 +1560,20 @@ static void zram_meta_free(struct zram *zram, u64 disksize)
 		return;
 
 	/* Free all pages that are still in this zram device */
-	for (index = 0; index < num_pages; index++)
+	for (index = 0; index < num_pages; index++) {
+#ifdef CONFIG_XRING_ZRAM_MEMCG
+		/* zgroup_untrack_obj() expects the slot lock held */
+		zram_slot_lock(zram, index);
 		zram_free_page(zram, index);
+		zram_slot_unlock(zram, index);
+#else
+		zram_free_page(zram, index);
+#endif
+	}
 
+#ifdef CONFIG_XRING_ZRAM_MEMCG
+	zgroup_free(zram);
+#endif
 	zs_destroy_pool(zram->mem_pool);
 	vfree(zram->table);
 	zram->table = NULL;
@@ -1613,6 +1600,12 @@ static bool zram_meta_alloc(struct zram *zram, u64 disksize)
 
 	for (index = 0; index < num_pages; index++)
 		spin_lock_init(&zram->table[index].lock);
+
+#ifdef CONFIG_XRING_ZRAM_MEMCG
+	/* zgroup_alloc() logs and leaves zram->zgroup NULL on failure */
+	if (zram->zgroup_enable)
+		zgroup_alloc(zram, num_pages);
+#endif
 	return true;
 }
 
@@ -1624,6 +1617,16 @@ static bool zram_meta_alloc(struct zram *zram, u64 disksize)
 static void zram_free_page(struct zram *zram, size_t index)
 {
 	unsigned long handle;
+
+#ifdef CONFIG_XRING_ZRAM_MEMCG
+	/*
+	 * Drop the slot from its memcg group. For a slot written back to the
+	 * zgroup bdev this also releases the extent space, updates the
+	 * stored/compressed stats and clears handle and size, so the code
+	 * below sees an empty slot and returns early.
+	 */
+	zgroup_untrack_obj(zram, index);
+#endif
 
 #ifdef CONFIG_ZRAM_TRACK_ENTRY_ACTIME
 	zram->table[index].ac_time = 0;
@@ -1725,6 +1728,18 @@ static int zram_read_page(struct zram *zram, struct page *page, u32 index,
 	int ret;
 
 	zram_slot_lock(zram, index);
+#ifdef CONFIG_XRING_ZRAM_MEMCG
+	/*
+	 * Count the fault for the slot's memcg and, if the object was written
+	 * back to the zgroup bdev, read it back into the pool first. May drop
+	 * and retake the slot lock.
+	 */
+	ret = zgroup_track_obj_fault(zram, index);
+	if (ret) {
+		zram_slot_unlock(zram, index);
+		return ret;
+	}
+#endif
 	if (!zram_test_flag(zram, index, ZRAM_WB)) {
 		/* Slot should be locked through out the function call */
 		ret = zram_read_from_zspool(zram, page, index);
@@ -1894,6 +1909,10 @@ out:
 		zram_set_handle(zram, index, handle);
 		zram_set_obj_size(zram, index, comp_len);
 	}
+#ifdef CONFIG_XRING_ZRAM_MEMCG
+	/* Swap-out pages are locked swap cache folios: memcg is stable */
+	zgroup_track_obj(zram, index, folio_memcg(page_folio(page)));
+#endif
 	zram_slot_unlock(zram, index);
 
 	/* Update stats */
@@ -1957,7 +1976,8 @@ static int scan_slots_for_recompress(struct zram *zram, u32 mode, u32 prio_max,
 
 		if (zram_test_flag(zram, index, ZRAM_WB) ||
 		    zram_test_flag(zram, index, ZRAM_SAME) ||
-		    zram_test_flag(zram, index, ZRAM_INCOMPRESSIBLE))
+		    zram_test_flag(zram, index, ZRAM_INCOMPRESSIBLE) ||
+		    zram_slot_in_zgroup_wb(zram, index))
 			goto next;
 
 		/* Already compressed with same of higher priority */
@@ -2123,10 +2143,23 @@ static int recompress_slot(struct zram *zram, u32 index, struct page *page,
 
 	zs_unmap_object(zram->mem_pool, handle_new);
 
+#ifdef CONFIG_XRING_ZRAM_MEMCG
+	{
+		/* keep the object in its memcg group across recompression */
+		unsigned short gid = zram_get_memcg_id(zram, index);
+
+		zram_free_page(zram, index);
+		zram_set_handle(zram, index, handle_new);
+		zram_set_obj_size(zram, index, comp_len_new);
+		zram_set_priority(zram, index, prio);
+		zgroup_track_obj_id(zram, index, gid);
+	}
+#else
 	zram_free_page(zram, index);
 	zram_set_handle(zram, index, handle_new);
 	zram_set_obj_size(zram, index, comp_len_new);
 	zram_set_priority(zram, index, prio);
+#endif
 
 	atomic64_add(comp_len_new, &zram->stats.compr_data_size);
 	atomic64_inc(&zram->stats.pages_stored);
@@ -2434,6 +2467,18 @@ static void zram_slot_free_notify(struct block_device *bdev,
 		return;
 	}
 
+#ifdef CONFIG_XRING_ZRAM_MEMCG_WRITEBACK
+	/*
+	 * Called under the swap lock: zgroup_untrack_obj() would sleep
+	 * waiting for an in-flight read-back. Leave the slot; the next write
+	 * or discard of it frees it.
+	 */
+	if (zram_test_flag(zram, index, ZRAM_GROUP_FAULT)) {
+		zram_slot_unlock(zram, index);
+		atomic64_inc(&zram->stats.miss_free);
+		return;
+	}
+#endif
 	zram_free_page(zram, index);
 	zram_slot_unlock(zram, index);
 }
@@ -2488,6 +2533,9 @@ static void zram_reset_device(struct zram *zram)
 	memset(&zram->stats, 0, sizeof(zram->stats));
 	atomic_set(&zram->pp_in_progress, 0);
 	reset_bdev(zram);
+#ifdef CONFIG_XRING_ZRAM_MEMCG_WRITEBACK
+	zgroup_reset_bdev(zram);
+#endif
 	up_write(&zram->init_lock);
 }
 
@@ -2599,6 +2647,60 @@ static int zram_open(struct gendisk *disk, blk_mode_t mode)
 	return 0;
 }
 
+#ifdef CONFIG_XRING_ZRAM_MEMCG
+/*
+ * /sys/block/zramX/zgroup_enable: per-memcg tracking of stored objects
+ * (X-Ring zgroup), used by memory.mctrl.stat / memory.xswapd.* and the
+ * zgroup writeback. Best set before disksize; enabling it on a live device
+ * tracks objects stored from then on. It cannot be turned off while the
+ * device is initialised.
+ */
+static ssize_t zgroup_enable_show(struct device *dev,
+				  struct device_attribute *attr, char *buf)
+{
+	struct zram *zram = dev_to_zram(dev);
+	bool val;
+
+	down_read(&zram->init_lock);
+	val = zram->zgroup_enable;
+	up_read(&zram->init_lock);
+
+	return sysfs_emit(buf, "%d\n", val);
+}
+
+static ssize_t zgroup_enable_store(struct device *dev,
+				   struct device_attribute *attr,
+				   const char *buf, size_t len)
+{
+	struct zram *zram = dev_to_zram(dev);
+	ssize_t ret = len;
+	bool val;
+
+	if (kstrtobool(buf, &val))
+		return -EINVAL;
+	/* the writeback wait queue and memcg hooks come from zram_xring_init() */
+	if (val && !xring_ready)
+		return -ENODEV;
+
+	down_write(&zram->init_lock);
+	if (init_done(zram)) {
+		if (!val && zram->zgroup_enable) {
+			ret = -EBUSY;
+		} else if (val && !zram->zgroup) {
+			zram->zgroup_enable = true;
+			zgroup_alloc(zram, zram->disksize >> PAGE_SHIFT);
+			if (!zram->zgroup)
+				ret = -ENOMEM;
+		}
+	} else {
+		zram->zgroup_enable = val;
+	}
+	up_write(&zram->init_lock);
+
+	return ret;
+}
+#endif
+
 static const struct block_device_operations zram_devops = {
 	.open = zram_open,
 	.submit_bio = zram_submit_bio,
@@ -2627,6 +2729,9 @@ static DEVICE_ATTR_RW(recomp_algorithm);
 static DEVICE_ATTR_WO(recompress);
 #endif
 static DEVICE_ATTR_WO(algorithm_params);
+#ifdef CONFIG_XRING_ZRAM_MEMCG
+static DEVICE_ATTR_RW(zgroup_enable);
+#endif
 
 static struct attribute *zram_disk_attrs[] = {
 	&dev_attr_disksize.attr,
@@ -2655,6 +2760,9 @@ static struct attribute *zram_disk_attrs[] = {
 	&dev_attr_recompress.attr,
 #endif
 	&dev_attr_algorithm_params.attr,
+#ifdef CONFIG_XRING_ZRAM_MEMCG
+	&dev_attr_zgroup_enable.attr,
+#endif
 	NULL,
 };
 
@@ -2859,6 +2967,83 @@ static int zram_remove_cb(int id, void *ptr, void *data)
 	return 0;
 }
 
+#ifdef CONFIG_XRING_ZRAM_MEMCG_WRITEBACK
+/* /dev/zram-control: ZRAM_IOC_SET_BDEV / ZRAM_IOC_GET_BDEV (zgroup_wb.c) */
+static const struct file_operations zram_control_fops = {
+	.owner		= THIS_MODULE,
+	.unlocked_ioctl	= zram_control_ioctl,
+	.compat_ioctl	= compat_ptr_ioctl,
+};
+
+static struct miscdevice zram_control_misc = {
+	.minor	= MISC_DYNAMIC_MINOR,
+	.name	= "zram-control",
+	.fops	= &zram_control_fops,
+};
+#endif
+
+#ifdef CONFIG_XRING_ZRAM_MEMCG
+/* Bring up the X-Ring parts. The zram devices themselves do not depend on it. */
+static int zram_xring_init(void)
+{
+	int ret;
+
+	ret = mctrl_init();
+	if (ret)
+		return ret;
+#ifdef CONFIG_XRING_ZRAM_MEMCG_WRITEBACK
+	ret = zgroup_wb_init();
+	if (ret)
+		goto err_mctrl;
+	ret = misc_register(&zram_control_misc);
+	if (ret)
+		goto err_wb;
+#endif
+#ifdef CONFIG_XRING_SMART_CACHE
+	ret = smart_cache_init();
+	if (ret)
+		goto err_misc;
+#endif
+#ifdef CONFIG_XRING_ZRAM_XSWAPD
+	ret = xswapd_init();
+	if (ret)
+		goto err_sc;
+#endif
+	return 0;
+
+#ifdef CONFIG_XRING_ZRAM_XSWAPD
+err_sc:
+#endif
+#ifdef CONFIG_XRING_SMART_CACHE
+	smart_cache_exit();
+err_misc:
+#endif
+#ifdef CONFIG_XRING_ZRAM_MEMCG_WRITEBACK
+	misc_deregister(&zram_control_misc);
+err_wb:
+	zgroup_wb_exit();
+err_mctrl:
+#endif
+	mctrl_exit();
+	return ret;
+}
+
+static void zram_xring_exit(void)
+{
+#ifdef CONFIG_XRING_ZRAM_XSWAPD
+	xswapd_exit();
+#endif
+#ifdef CONFIG_XRING_SMART_CACHE
+	smart_cache_exit();
+#endif
+#ifdef CONFIG_XRING_ZRAM_MEMCG_WRITEBACK
+	misc_deregister(&zram_control_misc);
+	zgroup_wb_exit();
+#endif
+	mctrl_exit();
+}
+#endif
+
 static void destroy_devices(void)
 {
 	class_unregister(&zram_control_class);
@@ -2906,6 +3091,13 @@ static int __init zram_init(void)
 		num_devices--;
 	}
 
+#ifdef CONFIG_XRING_ZRAM_MEMCG
+	/* zram itself works without it, so only warn */
+	ret = zram_xring_init();
+	if (ret)
+		pr_err("X-Ring zgroup init failed: %d\n", ret);
+	xring_ready = !ret;
+#endif
 	return 0;
 
 out_error:
@@ -2915,6 +3107,10 @@ out_error:
 
 static void __exit zram_exit(void)
 {
+#ifdef CONFIG_XRING_ZRAM_MEMCG
+	if (xring_ready)
+		zram_xring_exit();
+#endif
 	destroy_devices();
 }
 
@@ -2925,5 +3121,9 @@ module_param(num_devices, uint, 0);
 MODULE_PARM_DESC(num_devices, "Number of pre-created zram devices");
 
 MODULE_LICENSE("Dual BSD/GPL");
+#ifdef CONFIG_XRING_ZRAM_XSWAPD
+/* si_swapinfo() (xswapd.c) is exported in ACK's MINIDUMP namespace */
+MODULE_IMPORT_NS(MINIDUMP);
+#endif
 MODULE_AUTHOR("Nitin Gupta <ngupta@vflare.org>");
 MODULE_DESCRIPTION("Compressed RAM Block Device");
