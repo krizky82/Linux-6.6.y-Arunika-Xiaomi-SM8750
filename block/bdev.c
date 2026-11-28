@@ -943,6 +943,22 @@ void blkdev_put(struct block_device *bdev, void *holder)
 		sync_blockdev(bdev);
 
 	mutex_lock(&disk->open_mutex);
+	/*
+	 * Every claim is paired with an open, so if this is the last opener
+	 * and a claim is still held, that claim was leaked: an out-of-tree
+	 * module opened the device with a holder and released it with
+	 * blkdev_put(bdev, NULL) (the pre-6.5 API). On piano, Xiaomi's
+	 * bootmonitor.ko does that on the blackbox partition, which later
+	 * trips WARN_ON_ONCE(bdev->bd_holders) in blkdev_flush_mapping().
+	 * Drop the stale claim here instead. open_mutex serializes claims
+	 * against this check.
+	 */
+	if (!holder && bdev->bd_holders &&
+	    atomic_read(&bdev->bd_openers) == 1) {
+		holder = bdev->bd_holder;
+		pr_info_once("block: %pg: releasing claim leaked by holder %ps\n",
+			     bdev, holder);
+	}
 	if (holder)
 		bd_end_claim(bdev, holder);
 
