@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * StrelitziaApus-scheduling  v6
+ * StrelitziaApus-scheduling  v6-mod（基于 code002-2 的 v6）
  *
  * 内核态线程亲和性调度器 —— 规则、类别、场景全部内建，不依赖任何用户态模块。
  *
@@ -13,7 +13,14 @@
  *   android_rvh_set_task_comm     exec / prctl / pthread_setname_np 触发，
  *                                 登记后由工作队列应用（避免持锁重入）；
  *                                 改名后不再命中规则时自动还原
+ *   android_vh_cpuset_attach_task 进出 cpuset（切前后台）时立即重新判断
+ *   android_vh_dup_task_struct    记下被接管线程新建的子线程（会继承亲和性），
+ *                                 改名或下次扫描时放回 cpuset（见 sa_inherit）
+ *   android_vh_free_task          清理上面的登记
  *   追溯扫描                      启动后延时扫一次 + 定时重扫 + 写 apply 手动触发
+ *
+ * 接管目标是"规则掩码 ∩ 线程所在 cpuset"：后台 cpuset（0-3）里的线程不会
+ * 被钉到大核；交集为空就不接管。HyperOS 临时提到 RT 的线程保持现状。
  *
  * 不挂 android_rvh_sched_fork_init：fork 时新线程的 comm 还是父线程的名字，
  * 按它匹配会把子线程误钉到大核（改名后也不会放回）；而且该 restricted hook
@@ -33,10 +40,15 @@
  *   掩码: 0x0f 或 0-3
  *   comm 写 "." 表示该 uid 的兜底
  *
+ * ── 用户态开关 ──
+ *   /sys/module/strelitzia_scheduling/parameters/enabled   1 开 / 0 关（还原全部）
+ *   开机参数 strelitzia_scheduling.enabled=0 默认关闭
+ *
  * ── debugfs 覆盖 ──
  *   rules   写入新的规则表（整体替换内建默认表）
  *   scene   切场景 idle/touch/boost（自动重扫）
  *   apply   手动触发追溯扫描
+ *   enable  同 enabled 参数（可读）
  *   写 "reset" 回到内建默认表；写 "clear" 停用并还原所有线程
  */
 
@@ -67,7 +79,11 @@
 #include <uapi/linux/sched/types.h>
 #include <linux/sched/types.h>
 
+#include <linux/moduleparam.h>
+#include <linux/sysfs.h>
+
 #include <trace/hooks/sched.h>
+#include <trace/hooks/cgroup.h>
 
 
 /*
@@ -143,9 +159,10 @@ struct sa_pending {
  *
  * SM8750P 实测拓扑：policy0 = CPU0-5（max 3.53 GHz），policy6 = CPU6-7（max 4.32 GHz）
  *
- * 默认只在 touch / boost 场景把渲染类线程提到大核；idle 场景完全不动，
- * 这样即使规则不理想，最坏情况也只是触摸时多费一点电。
- * 想更省电可以把 touch 也去掉，只留 boost。
+ * 默认规则没有写场景，所以在所有场景（包括 idle）都生效；系统里也没有
+ * 任何东西会去写 scene，它一直是 idle。只想在触摸/加速时生效，就给规则
+ * 加上 "touch,boost" 并由用户态切换 scene。（v6 的注释说默认 idle 不动，
+ * 与规则表不符。）
  */
 static const char sa_default_rules[] =
 	"class big   0xc0\n"
@@ -182,19 +199,32 @@ static atomic_t		 sa_pending_cnt = ATOMIC_INIT(0);
 static unsigned int	 sa_scene_cur = SA_SCENE_IDLE;
 static bool		 sa_uclamp_on = true;
 static bool		 sa_armed;		/* 延时武装，避开开机早期 */
+static bool		 sa_enabled = true;	/* mod：用户态总开关（见 enabled 参数） */
+static bool		 sa_inited;
+static DEFINE_MUTEX(sa_enable_mutex);
+
+/* 钩子是否工作：用户开着、已武装、规则表非空。可能睡眠。 */
+static void sa_update_active(void)
+{
+	if (READ_ONCE(sa_enabled) && READ_ONCE(sa_armed) && sa_tab.nr)
+		static_branch_enable(&sa_active);
+	else
+		static_branch_disable(&sa_active);
+}
 
 static struct dentry	*sa_debugfs;
 
 /* ---------------------------------------------------------------- 工具 */
 
-static inline unsigned long sa_uid_of(struct task_struct *p)
+/* mod：凭据在 RCU 下读（/proc/<tid>/comm 可改别的线程的名字，它的凭据可能同时被替换） */
+static unsigned long sa_uid_of(struct task_struct *p)
 {
-	const struct cred *cred = READ_ONCE(p->real_cred);
+	unsigned long uid;
 
-	if (cred)
-		return __kuid_val(cred->uid) % 100000;
-
-	return 0;
+	rcu_read_lock();
+	uid = __kuid_val(__task_cred(p)->uid) % 100000;
+	rcu_read_unlock();
+	return uid;
 }
 
 static bool sa_comm_match(const struct sa_rule *r, const char *comm)
@@ -281,7 +311,8 @@ static int sa_parse_mask(const char *str, struct cpumask *mask)
 		}
 		return 0;
 	}
-	return cpumask_parse(str, mask);
+	/* mod：文档写的是 "0-3" 这种列表格式；cpumask_parse() 只认十六进制 */
+	return cpulist_parse(str, mask);
 }
 
 static int sa_resolve_mask(struct sa_table *t, const char *tok,
@@ -329,35 +360,54 @@ static unsigned int sa_parse_scenes(const char *tok)
  * 用 sched_setattr_nocheck 设 uclamp_min：让 WALT/schedutil 立刻把线程
  * 当成"需要满算力"来对待 —— 比 Uperf 直接给 RT 98 温和，出错最坏是费电。
  */
-/* 不受 sa_uclamp_on 控制的底层设置；还原时也用它。返回是否真的写入。 */
-static bool __sa_set_uclamp(struct task_struct *p, u32 min)
+/*
+ * 只改 uclamp_min，调度策略和优先级保持原样。不受 sa_uclamp_on 控制；
+ * 还原时也用它。返回是否真的写入。
+ *
+ * mod：SCHED_FLAG_KEEP_POLICY / KEEP_PARAMS 的"保持"语义只在系统调用入口
+ * 里实现，sched_setattr_nocheck() 直接用 attr->sched_policy —— 以前传
+ * SCHED_NORMAL，会把 SCHED_BATCH / SCHED_IDLE 线程改成 SCHED_NORMAL。
+ * 现在传线程自己的策略和参数（KEEP_PARAMS 仍让内核不改参数）。
+ * allow_rt：还原时 RT 线程也要写回原值（HyperOS xr_qs 会把渲染线程临时
+ * 提到 RT），接管时则不碰 RT。
+ */
+static bool __sa_set_uclamp(struct task_struct *p, u32 min, bool allow_rt)
 {
 	struct sched_attr attr = {
 		.size		= sizeof(attr),
-		.sched_policy	= SCHED_NORMAL,
-		.sched_flags	= SCHED_FLAG_UTIL_CLAMP_MIN | SCHED_FLAG_KEEP_ALL,
-		.sched_nice	= PRIO_TO_NICE(p->static_prio),
-		.sched_util_min	= min,
+		.sched_flags	= SCHED_FLAG_UTIL_CLAMP_MIN |
+				  SCHED_FLAG_KEEP_PARAMS,
+		.sched_util_min	= min_t(u32, min, 1024),
 	};
+	int policy;
 
-	/* 只对普通调度类动手；RT/DEADLINE 或内核线程一律跳过 */
 	if (!p || (p->flags & PF_KTHREAD))
 		return false;
-	if (p->policy != SCHED_NORMAL && p->policy != SCHED_BATCH &&
-	    p->policy != SCHED_IDLE)
-		return false;
-	if (min > 1024)
-		min = 1024;
 
-	attr.sched_util_min = min;
+	policy = READ_ONCE(p->policy);
+	switch (policy) {
+	case SCHED_NORMAL:
+	case SCHED_BATCH:
+	case SCHED_IDLE:
+		attr.sched_nice = task_nice(p);
+		break;
+	case SCHED_FIFO:
+	case SCHED_RR:
+		if (!allow_rt)
+			return false;
+		attr.sched_priority = READ_ONCE(p->rt_priority);
+		break;
+	default:			/* DEADLINE 等一律不碰 */
+		return false;
+	}
+	attr.sched_policy = policy;
+
 	return sched_setattr_nocheck(p, &attr) == 0;
 }
 
-static bool sa_apply_uclamp(struct task_struct *p, u32 min)
+static inline bool sa_is_rt(struct task_struct *p)
 {
-	if (!sa_uclamp_on)
-		return false;
-	return __sa_set_uclamp(p, min);
+	return p->policy == SCHED_FIFO || p->policy == SCHED_RR;
 }
 
 /* ---------------------------------------------------------- 接管登记 */
@@ -407,73 +457,172 @@ static inline u32 sa_cur_umin(struct task_struct *p)
 }
 
 /*
- * 接管：设亲和性 + uclamp，并登记（已登记的保留最初的 orig_umin）。
- * 可能睡眠，只在工作队列里调用。hit 非空时，亲和性有变化则 +1。
+ * mod：被接管线程新建的线程会继承亲和性（cpuset_fork() 把父线程的
+ * cpus_ptr 原样设给子线程）和 uclamp_min。以前没人管这些子线程：实测桌面
+ * 100 个线程里 43 个被 1.ui 带到了 6-7 核上，永远不会放回。
+ *
+ * android_vh_dup_task_struct（普通 hook，不占 restricted 槽）里按子线程的
+ * task_struct 指针登记到 sa_inherit；这时子线程还没有 pid，cpuset_fork()
+ * 也还没跑，所以真正的处理放在它改名时或下次扫描时（工作队列里）：命中
+ * 规则就正常接管，否则放回 cpuset 掩码、uclamp_min 写回。
+ * 线程释放时（android_vh_free_task，可能在软中断里）删除登记，所以锁用
+ * XA_FLAGS_LOCK_IRQ。值编码：bit 0-10 父线程接管前的 uclamp_min，bit 11-21
+ * 子线程继承到的 uclamp_min。
  */
-static void sa_pin(struct task_struct *p, const struct cpumask *mask,
-		   u32 umin, unsigned int *hit)
+static DEFINE_XARRAY_FLAGS(sa_inherit, XA_FLAGS_LOCK_IRQ);
+
+#define SA_INH_ORIG(v)		((u32)((v) & 0x7ff))
+#define SA_INH_GOT(v)		((u32)(((v) >> 11) & 0x7ff))
+#define SA_INH_VAL(orig, got)	((unsigned long)(orig) | ((unsigned long)(got) << 11))
+
+static inline bool sa_is_inherited(struct task_struct *p)
 {
-	struct sa_mark *m, *old;
-	u32 orig;
-	bool uset = false;
+	return !xa_empty(&sa_inherit) && xa_load(&sa_inherit, (unsigned long)p);
+}
 
-	mutex_lock(&sa_mark_mutex);
-	old = sa_mark_find(p);
-	orig = old ? old->orig_umin : sa_cur_umin(p);
+/* 取出并删除 p 的继承登记；有则返回 true */
+static bool sa_take_inherit(struct task_struct *p, u32 *orig, u32 *got)
+{
+	void *e;
 
-	if (!cpumask_equal(&p->cpus_mask, mask) &&
-	    !set_cpus_allowed_ptr(p, mask) && hit)
-		(*hit)++;
-	if (umin)
-		uset = sa_apply_uclamp(p, umin);
-	if (old)
-		uset |= old->uclamp_set;
+	if (xa_empty(&sa_inherit))
+		return false;
+	e = xa_erase_irq(&sa_inherit, (unsigned long)p);
+	if (!e || !xa_is_value(e))
+		return false;
+	*orig = SA_INH_ORIG(xa_to_value(e));
+	*got = SA_INH_GOT(xa_to_value(e));
+	return true;
+}
 
-	if (old && old->uclamp_set == uset)
-		goto out;			/* 登记内容不变 */
+/* 亲和性放回所在 cpuset 的掩码 */
+static void sa_restore_mask(struct task_struct *p)
+{
+	cpumask_var_t mask;
 
-	m = kmalloc(sizeof(*m), GFP_KERNEL);
-	if (!m)
-		goto out;
-	m->start_time = p->start_time;
-	m->orig_umin = orig;
-	m->uclamp_set = uset;
-	old = xa_store(&sa_marks, p->pid, m, GFP_KERNEL);
-	if (xa_is_err(old))
-		kfree(m);
-	else if (old)
-		kfree_rcu(old, rcu);		/* 旧登记或 pid 复用留下的陈旧项 */
-out:
-	mutex_unlock(&sa_mark_mutex);
+	if (!alloc_cpumask_var(&mask, GFP_KERNEL))
+		return;
+	cpuset_cpus_allowed(p, mask);
+	if (!cpumask_equal(&p->cpus_mask, mask))
+		set_cpus_allowed_ptr(p, mask);
+	free_cpumask_var(mask);
+}
+
+/* 继承来的接管还原：uclamp_min 还是继承到的值才写回（别人改过就不动） */
+static void sa_restore_inherited(struct task_struct *p, u32 orig, u32 got)
+{
+	sa_restore_mask(p);
+	if (got != orig && sa_cur_umin(p) == got)
+		__sa_set_uclamp(p, orig, true);
 }
 
 /* 还原单个线程：亲和性回到所在 cpuset，uclamp_min 写回原值。持有 sa_mark_mutex。 */
 static void sa_restore(struct task_struct *p, const struct sa_mark *m)
 {
-	cpumask_var_t mask;
-
-	if (alloc_cpumask_var(&mask, GFP_KERNEL)) {
-		cpuset_cpus_allowed(p, mask);
-		if (!cpumask_equal(&p->cpus_mask, mask))
-			set_cpus_allowed_ptr(p, mask);
-		free_cpumask_var(mask);
-	}
+	sa_restore_mask(p);
 	if (m->uclamp_set)
-		__sa_set_uclamp(p, m->orig_umin);
+		__sa_set_uclamp(p, m->orig_umin, true);
 }
 
-/* 若 p 已登记则还原并注销 */
+/* 注销 p 的登记并还原（调用者持有 sa_mark_mutex） */
+static void sa_drop_mark(struct task_struct *p, struct sa_mark *m)
+{
+	xa_erase(&sa_marks, p->pid);
+	sa_restore(p, m);
+	kfree_rcu(m, rcu);
+}
+
+/*
+ * 接管：设亲和性 + uclamp，并登记（已登记的保留最初的 orig_umin）。
+ * 可能睡眠，只在工作队列里调用。hit 非空时，亲和性有变化则 +1。
+ *
+ * mod：
+ * - 目标 = 规则掩码 ∩ 线程所在 cpuset。set_cpus_allowed_ptr() 不检查
+ *   cpuset，以前后台应用（background = 0-3）的渲染线程也被钉到 6-7 并
+ *   拉满 uclamp，应用切到后台后 cpuset 放回 0-3，15 秒后的重扫又钉回去。
+ *   交集为空（后台）就不接管，已接管的还原。
+ * - 期望的 uclamp_min 为 0（规则没写 u=，或 uclamp 开关关闭）而之前设过
+ *   时写回原值；以前关掉 uclamp 开关不会撤销已设的值。
+ */
+static void sa_pin(struct task_struct *p, const struct cpumask *mask,
+		   u32 umin, unsigned int *hit)
+{
+	struct sa_mark *m, *old;
+	cpumask_var_t target;
+	u32 orig, got = 0;
+	bool inherited, uset = false;
+
+	if (!alloc_cpumask_var(&target, GFP_KERNEL))
+		return;
+
+	mutex_lock(&sa_mark_mutex);
+	old = sa_mark_find(p);
+	inherited = sa_take_inherit(p, &orig, &got);
+	if (old)
+		orig = old->orig_umin;
+	else if (!inherited)
+		orig = sa_cur_umin(p);
+
+	cpuset_cpus_allowed(p, target);
+	if (!cpumask_and(target, target, mask)) {
+		if (old)
+			sa_drop_mark(p, old);
+		else if (inherited)
+			sa_restore_inherited(p, orig, got);
+		goto out;
+	}
+
+	/*
+	 * mod：先登记、再改亲和性。以前顺序相反：线程刚被钉到大核、登记还没
+	 * 写入时新建的子线程，dup 钩子找不到父线程的登记，继承来的接管就
+	 * 永远不会被放回（QEMU 测试里复现过）。uclamp_set 按"这次是否要设"
+	 * 预先记下：写入失败时它为真也无害（还原时写回的就是当前值）。
+	 */
+	uset = umin && sa_uclamp_on;
+	if (!old || old->uclamp_set != uset) {
+		struct sa_mark *prev;
+
+		m = kmalloc(sizeof(*m), GFP_KERNEL);
+		if (!m)
+			goto out;		/* 记不下就不接管，免得以后还原不了 */
+		m->start_time = p->start_time;
+		m->orig_umin = orig;
+		m->uclamp_set = uset;
+		prev = xa_store(&sa_marks, p->pid, m, GFP_KERNEL);
+		if (xa_is_err(prev)) {
+			kfree(m);
+			goto out;
+		}
+		if (prev)
+			kfree_rcu(prev, rcu);	/* 旧登记或 pid 复用留下的陈旧项 */
+	}
+
+	if (!cpumask_equal(&p->cpus_mask, target) &&
+	    !set_cpus_allowed_ptr(p, target) && hit)
+		(*hit)++;
+
+	if (uset)
+		__sa_set_uclamp(p, umin, false);
+	else if ((old && old->uclamp_set) ||
+		 (inherited && got != orig && sa_cur_umin(p) == got))
+		__sa_set_uclamp(p, orig, true);	/* 不再需要：写回原值 */
+out:
+	mutex_unlock(&sa_mark_mutex);
+	free_cpumask_var(target);
+}
+
+/* 若 p 已登记（或继承了接管）则还原并注销 */
 static void sa_unpin(struct task_struct *p)
 {
 	struct sa_mark *m;
+	u32 orig, got;
 
 	mutex_lock(&sa_mark_mutex);
 	m = sa_mark_find(p);
-	if (m) {
-		xa_erase(&sa_marks, p->pid);
-		sa_restore(p, m);
-		kfree_rcu(m, rcu);
-	}
+	if (m)
+		sa_drop_mark(p, m);
+	if (sa_take_inherit(p, &orig, &got) && !m)
+		sa_restore_inherited(p, orig, got);
 	mutex_unlock(&sa_mark_mutex);
 }
 
@@ -520,8 +669,7 @@ static void sa_queue_apply(struct task_struct *p, const struct cpumask *mask,
 
 	if (!p)
 		return;
-	if (mask && cpumask_equal(&p->cpus_mask, mask) && !uclamp_min)
-		return;
+	/* mod：不再按"掩码已相同"跳过：目标还取决于 cpuset，sa_pin() 自己判断 */
 	if (atomic_read(&sa_pending_cnt) >= SA_WQ_MAX)
 		return;
 
@@ -562,9 +710,18 @@ static unsigned int sa_sweep_marks(void)
 		struct task_struct *t = sa_mark_task(pid, m);
 		bool keep = false;
 
+		/*
+		 * mod：HyperOS xr_qs 会把 UI/渲染线程临时提到 RT 98。RT 期间保持
+		 * 现状、保留登记：以前这里当成"不再命中"，还原亲和性却跳过了
+		 * uclamp（RT 不让写）再删掉登记，uclamp_min 1024 就留在线程上，
+		 * 下次接管时还被当成"原值"记下，再也回不到 0。
+		 */
 		if (t) {
+			unsigned long uid = sa_uid_of(t);
+
 			spin_lock(&sa_lock);
-			keep = !sa_skip(t) && sa_lookup(sa_uid_of(t), t->comm);
+			keep = (sa_is_rt(t) && !(t->flags & PF_KTHREAD)) ||
+			       (!sa_skip(t) && sa_lookup(uid, t->comm));
 			spin_unlock(&sa_lock);
 		}
 		if (keep) {
@@ -597,12 +754,18 @@ static void sa_sweep_work(struct work_struct *w)
 {
 	static struct task_struct *batch[SA_MAX_SWEEP];
 	static u32 batch_uclamp[SA_MAX_SWEEP];
-	unsigned int n = 0, i, hit = 0, restored;
+	static bool batch_revert[SA_MAX_SWEEP];
+	unsigned int n = 0, i, hit = 0, inh = 0, restored;
 	struct task_struct *g, *t;
+
+	/* mod：关闭（enable 0）后定时重扫照样在跑，以前会把线程又钉回去 */
+	if (!static_branch_unlikely(&sa_active))
+		return;
 
 	rcu_read_lock();
 	for_each_process_thread(g, t) {
 		const struct sa_rule *r;
+		unsigned long uid;
 
 		if (n >= SA_MAX_SWEEP)
 			break;
@@ -612,14 +775,17 @@ static void sa_sweep_work(struct work_struct *w)
 			break;
 
 		/* 规则掩码在锁内拷贝：解锁后规则表可能被 debugfs 整体替换 */
+		uid = sa_uid_of(t);
 		spin_lock(&sa_lock);
-		r = sa_lookup(sa_uid_of(t), t->comm);
+		r = sa_lookup(uid, t->comm);
 		if (r) {
 			cpumask_copy(sa_batch_mask[n], r->mask);
 			batch_uclamp[n] = r->uclamp_min;
 		}
 		spin_unlock(&sa_lock);
-		if (!r) {
+		batch_revert[n] = !r;
+		/* 不命中规则的只处理继承了接管的（见 sa_inherit） */
+		if (!r && !sa_is_inherited(t)) {
 			free_cpumask_var(sa_batch_mask[n]);
 			continue;
 		}
@@ -630,8 +796,15 @@ static void sa_sweep_work(struct work_struct *w)
 	rcu_read_unlock();
 
 	for (i = 0; i < n; i++) {
-		if (pid_alive(batch[i]))
-			sa_pin(batch[i], sa_batch_mask[i], batch_uclamp[i], &hit);
+		if (pid_alive(batch[i])) {
+			if (batch_revert[i]) {
+				sa_unpin(batch[i]);
+				inh++;
+			} else {
+				sa_pin(batch[i], sa_batch_mask[i],
+				       batch_uclamp[i], &hit);
+			}
+		}
 		put_task_struct(batch[i]);
 		free_cpumask_var(sa_batch_mask[i]);
 	}
@@ -639,8 +812,8 @@ static void sa_sweep_work(struct work_struct *w)
 	/* 不再命中的已接管线程放回去，顺带清理已退出线程的登记 */
 	restored = sa_sweep_marks();
 
-	pr_info("sweep: %u matched, %u re-applied, %u restored (scene=%u)\n",
-		n, hit, restored, sa_scene_cur);
+	pr_info("sweep: %u matched, %u re-applied, %u restored, %u inherited released (scene=%u)\n",
+		n - inh, hit, restored, inh, sa_scene_cur);
 }
 
 
@@ -668,10 +841,12 @@ static void sa_periodic_work(struct work_struct *w)
  */
 static void sa_arm_work(struct work_struct *w)
 {
-	sa_armed = true;
-	if (sa_tab.nr)
-		static_branch_enable(&sa_active);
-	pr_info("armed at T+%ums (%u rules)\n", SA_ARM_MS, sa_tab.nr);
+	mutex_lock(&sa_enable_mutex);
+	WRITE_ONCE(sa_armed, true);
+	sa_update_active();
+	mutex_unlock(&sa_enable_mutex);
+	pr_info("armed at T+%ums (%u rules, %s)\n", SA_ARM_MS, sa_tab.nr,
+		READ_ONCE(sa_enabled) ? "enabled" : "disabled");
 	queue_work(sa_wq, &sa_sweep);
 	schedule_delayed_work(&sa_periodic, msecs_to_jiffies(SA_RESWEEP_MS));
 }
@@ -686,15 +861,17 @@ static DECLARE_DELAYED_WORK(sa_arm, sa_arm_work);
  * 还原：把登记过的线程全部放回各自 cpuset 的掩码，uclamp_min 写回原值。
  * clear / reset / enable 0 之前调用，否则线程会停在我们上次设置的簇上。
  */
-static void sa_revert_all(void)
+static void sa_revert_work(struct work_struct *w)
 {
+	static struct task_struct *batch[SA_MAX_SWEEP];
+	struct task_struct *g, *t;
 	struct sa_mark *m;
 	unsigned long pid;
-	unsigned int n = 0;
+	unsigned int n = 0, k = 0, i;
 
 	mutex_lock(&sa_mark_mutex);
 	xa_for_each(&sa_marks, pid, m) {
-		struct task_struct *t = sa_mark_task(pid, m);
+		t = sa_mark_task(pid, m);
 
 		xa_erase(&sa_marks, pid);
 		if (t) {
@@ -706,15 +883,67 @@ static void sa_revert_all(void)
 	}
 	mutex_unlock(&sa_mark_mutex);
 
-	pr_info("revert: %u task(s) restored\n", n);
+	/* mod：继承了接管的线程也放回去（登记按指针，要从线程表里找） */
+	if (!xa_empty(&sa_inherit)) {
+		rcu_read_lock();
+		for_each_process_thread(g, t) {
+			if (k >= SA_MAX_SWEEP)
+				break;
+			if (sa_is_inherited(t)) {
+				get_task_struct(t);
+				batch[k++] = t;
+			}
+		}
+		rcu_read_unlock();
+		for (i = 0; i < k; i++) {
+			if (pid_alive(batch[i]))
+				sa_unpin(batch[i]);
+			put_task_struct(batch[i]);
+		}
+	}
+
+	pr_info("revert: %u task(s) restored, %u inherited\n", n, k);
+}
+
+static DECLARE_WORK(sa_revert, sa_revert_work);
+
+/*
+ * 还原全部。mod：放到有序工作队列里执行并等它完成，排在前面的接管先跑完，
+ * 不会在还原之后又把线程钉上去；也和扫描共用的静态数组互斥。
+ */
+static void sa_revert_all(void)
+{
+	queue_work(sa_wq, &sa_revert);
+	flush_work(&sa_revert);
+}
+
+/* mod：总开关，sysfs 参数 enabled 和 debugfs enable 共用 */
+static void sa_set_enabled(bool on)
+{
+	mutex_lock(&sa_enable_mutex);
+	WRITE_ONCE(sa_enabled, on);
+	sa_update_active();
+	mutex_unlock(&sa_enable_mutex);
+
+	/* 钩子已停；还原排在已入队的接管之后，不会被它们盖掉 */
+	if (on)
+		queue_work(sa_wq, &sa_sweep);
+	else
+		sa_revert_all();
+	pr_info("%s\n", on ? "enabled" : "disabled (all tasks restored)");
 }
 
 /* ------------------------------------------------------------- 钩子 */
 
-static void sa_on_set_task_comm(void *data, struct task_struct *p, bool exec)
+/*
+ * 按当前名字重新判断一个线程：命中规则就（重新）接管，否则若被我们接管过
+ * 或继承了接管就还原。改名钩子和 cpuset 迁移钩子共用。
+ */
+static void sa_evaluate(struct task_struct *p)
 {
 	const struct sa_rule *r = NULL;
 	cpumask_var_t mask;
+	unsigned long uid;
 	u32 uclamp = 0;
 
 	if (!static_branch_unlikely(&sa_active))
@@ -725,8 +954,9 @@ static void sa_on_set_task_comm(void *data, struct task_struct *p, bool exec)
 	if (!alloc_cpumask_var(&mask, GFP_ATOMIC))
 		return;
 
+	uid = sa_uid_of(p);
 	spin_lock(&sa_lock);
-	r = sa_lookup(sa_uid_of(p), p->comm);
+	r = sa_lookup(uid, p->comm);
 	if (r) {
 		cpumask_copy(mask, r->mask);
 		uclamp = r->uclamp_min;
@@ -735,25 +965,74 @@ static void sa_on_set_task_comm(void *data, struct task_struct *p, bool exec)
 
 	if (r)
 		sa_queue_apply(p, mask, uclamp);
-	else if (sa_is_marked(p))
-		sa_queue_apply(p, NULL, 0);	/* 改名后不再命中：还原 */
+	else if (sa_is_marked(p) || sa_is_inherited(p))
+		sa_queue_apply(p, NULL, 0);	/* 不再命中：还原 */
 	free_cpumask_var(mask);
 }
 
+static void sa_on_set_task_comm(void *data, struct task_struct *p, bool exec)
+{
+	sa_evaluate(p);
+}
 
 /*
- * 纠偏：Android 的 cpuset、vip_sched、mi_game 都可能在我们之后重设亲和性。
- * 命中规则的线程被改走时拉回来。
- * 自己调用 set_cpus_allowed_ptr() 会再次触发本钩子，用 per-cpu 标志防重入。
+ * mod：进出 cpuset（应用切前台/后台）时立即重新判断：cpuset_attach 已把
+ * 亲和性设成新 cpuset 的掩码，sa_pin() 再按"规则 ∩ cpuset"接管或还原。
+ * 以前要等最多 15 秒的定时重扫。普通 hook，cpuset_mutex 下调用，这里只排队。
  */
+static void sa_on_cpuset_attach(void *data, struct cgroup_subsys_state *css,
+				struct task_struct *p)
+{
+	sa_evaluate(p);
+}
 
+/* mod：记下被接管线程（或已继承接管的线程）新建的子线程，见 sa_inherit */
+static void sa_on_dup_task(void *data, struct task_struct *tsk,
+			   struct task_struct *orig)
+{
+	unsigned long v = 0;
+	struct sa_mark *m;
+	bool found = false;
+	void *e;
 
-/*
- * cpuset 走的是 set_cpus_allowed_ptr() 而不是 sched_setaffinity()，
- * 上面那个钩子抓不到。这里补一个：如果新掩码仍然覆盖我们的目标，
- * 说明我们被"放宽"了（比如 cpuset 把 6,7 改回 0-7），拉回去；
- * 如果新掩码里根本没有我们的目标（进了受限 cpuset），就不强求。
- */
+	if (!static_branch_unlikely(&sa_active))
+		return;
+	if (!orig || (orig->flags & PF_KTHREAD))
+		return;
+
+	rcu_read_lock();
+	m = sa_mark_find(orig);
+	if (m) {
+		v = SA_INH_VAL(m->uclamp_set ? m->orig_umin : sa_cur_umin(orig),
+			       sa_cur_umin(orig));
+		found = true;
+	} else if (!xa_empty(&sa_inherit)) {
+		e = xa_load(&sa_inherit, (unsigned long)orig);
+		if (e && xa_is_value(e)) {	/* 孙线程：沿用父线程的原值 */
+			v = SA_INH_VAL(SA_INH_ORIG(xa_to_value(e)),
+				       sa_cur_umin(orig));
+			found = true;
+		}
+	}
+	rcu_read_unlock();
+
+	/* dup_task_struct() 在进程上下文、未持锁，可以睡眠分配 */
+	if (found)
+		xa_store_irq(&sa_inherit, (unsigned long)tsk, xa_mk_value(v),
+			     GFP_KERNEL);
+}
+
+/* 线程释放（可能在 RCU 软中断里）：删掉按指针的继承登记 */
+static void sa_on_free_task(void *data, struct task_struct *p)
+{
+	unsigned long flags;
+
+	if (xa_empty(&sa_inherit))
+		return;
+	xa_lock_irqsave(&sa_inherit, flags);
+	__xa_erase(&sa_inherit, (unsigned long)p);
+	xa_unlock_irqrestore(&sa_inherit, flags);
+}
 
 /* ------------------------------------------------------------- 解析装载 */
 
@@ -896,10 +1175,9 @@ static int sa_load_table(char *text)
 	sa_tab = new;
 	spin_unlock(&sa_lock);
 
-	if (sa_tab.nr && sa_armed)
-		static_branch_enable(&sa_active);
-	else if (!sa_tab.nr)
-		static_branch_disable(&sa_active);
+	mutex_lock(&sa_enable_mutex);
+	sa_update_active();
+	mutex_unlock(&sa_enable_mutex);
 
 	pr_info("table loaded: %u rule(s), %u class(es)\n",
 		sa_tab.nr, sa_tab.nr_classes);
@@ -983,11 +1261,14 @@ static ssize_t sa_rules_write(struct file *file, const char __user *ubuf,
 	strim(kbuf);
 
 	if (!strncmp(kbuf, "clear", 5)) {
-		sa_revert_all();
+		/* 先停钩子、清表，再还原（还原排在已入队的接管之后） */
 		spin_lock(&sa_lock);
 		sa_free_table(&sa_tab);
 		spin_unlock(&sa_lock);
-		static_branch_disable(&sa_active);
+		mutex_lock(&sa_enable_mutex);
+		sa_update_active();
+		mutex_unlock(&sa_enable_mutex);
+		sa_revert_all();
 		pr_info("cleared (disabled)\n");
 		kfree(kbuf);
 		return count;
@@ -1147,23 +1428,34 @@ static ssize_t sa_enable_write(struct file *file, const char __user *ubuf,
 	if (copy_from_user(buf, ubuf, count))
 		return -EFAULT;
 
-	if (buf[0] == '0') {
-		sa_revert_all();
-		static_branch_disable(&sa_active);
-		pr_info("disabled by user\n");
-	} else {
-		sa_armed = true;
-		if (sa_tab.nr)
-			static_branch_enable(&sa_active);
-		queue_work(sa_wq, &sa_sweep);
-		pr_info("enabled by user\n");
+	if (buf[0] != '0') {
+		/* 早于 T+8s 写 1 也立即武装（与以前相同） */
+		mutex_lock(&sa_enable_mutex);
+		WRITE_ONCE(sa_armed, true);
+		mutex_unlock(&sa_enable_mutex);
 	}
+	sa_set_enabled(buf[0] != '0');
 	return count;
+}
+
+static int sa_enable_show(struct seq_file *m, void *v)
+{
+	seq_printf(m, "%d\n", READ_ONCE(sa_enabled) ? 1 : 0);
+	return 0;
+}
+
+static int sa_enable_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, sa_enable_show, NULL);
 }
 
 static const struct file_operations sa_enable_fops = {
 	.owner		= THIS_MODULE,
+	.open		= sa_enable_open,
+	.read		= seq_read,
 	.write		= sa_enable_write,
+	.llseek		= seq_lseek,
+	.release	= single_release,
 };
 
 
@@ -1224,7 +1516,7 @@ static int __init sa_init(void)
 	debugfs_create_file("scene", 0600, sa_debugfs, NULL, &sa_scene_fops);
 	debugfs_create_file("apply", 0200, sa_debugfs, NULL, &sa_apply_fops);
 	debugfs_create_file("dump", 0400, sa_debugfs, NULL, &sa_dump_fops);
-	debugfs_create_file("enable", 0200, sa_debugfs, NULL, &sa_enable_fops);
+	debugfs_create_file("enable", 0600, sa_debugfs, NULL, &sa_enable_fops);
 	debugfs_create_file("uclamp", 0600, sa_debugfs, NULL, &sa_uclamp_fops);
 
 	/* 内建默认规则：开机即生效，不需要任何用户态配合 */
@@ -1236,21 +1528,39 @@ static int __init sa_init(void)
 			pr_err("builtin rules failed: %d\n", ret);
 	}
 
+	/* 普通 hook 先注册：restricted 的改名钩子注册后无法撤销 */
+	ret = register_trace_android_vh_free_task(sa_on_free_task, NULL);
+	if (ret) {
+		pr_err("register free_task failed: %d\n", ret);
+		goto err;
+	}
+	ret = register_trace_android_vh_dup_task_struct(sa_on_dup_task, NULL);
+	if (ret) {
+		pr_err("register dup_task_struct failed: %d\n", ret);
+		goto err_free_hook;
+	}
+	/* 可选：没有它只是要等定时重扫 */
+	if (register_trace_android_vh_cpuset_attach_task(sa_on_cpuset_attach, NULL))
+		pr_warn("register cpuset_attach_task failed (cpuset moves picked up by the periodic sweep)\n");
+
 	ret = register_trace_android_rvh_set_task_comm(sa_on_set_task_comm, NULL);
 	if (ret) {
 		pr_err("register set_task_comm failed: %d\n", ret);
-		goto err;
+		unregister_trace_android_vh_cpuset_attach_task(sa_on_cpuset_attach, NULL);
+		unregister_trace_android_vh_dup_task_struct(sa_on_dup_task, NULL);
+		goto err_free_hook;
 	}
 
-	if (ret) {
-		pr_warn("register sched_setaffinity failed: %d (纠偏关闭)\n", ret);
-		ret = 0;
-	}
-
+	sa_inited = true;
 	schedule_delayed_work(&sa_arm, msecs_to_jiffies(SA_ARM_MS));
 
-	pr_info("ready (v6: builtin rules, %u entries)\n", sa_tab.nr);
+	pr_info("ready (v6-mod: builtin rules, %u entries, %s)\n", sa_tab.nr,
+		READ_ONCE(sa_enabled) ? "enabled" : "disabled by strelitzia_scheduling.enabled=0");
 	return 0;
+
+err_free_hook:
+	unregister_trace_android_vh_free_task(sa_on_free_task, NULL);
+	tracepoint_synchronize_unregister();
 
 err:
 	debugfs_remove_recursive(sa_debugfs);
@@ -1259,6 +1569,39 @@ err_wq:
 	destroy_workqueue(sa_wq);
 	return ret;
 }
+
+/*
+ * mod：用户态总开关  /sys/module/strelitzia_scheduling/parameters/enabled
+ *   读：1 = 开，0 = 关；root 写 0 = 停用并把所有线程还原，写 1 = 重新启用
+ *   开机参数 strelitzia_scheduling.enabled=0 可默认关闭（早于 sa_init 解析，
+ *   这时只记下取值）。debugfs 的 enable 是同一个开关。
+ */
+static int sa_enabled_param_set(const char *val, const struct kernel_param *kp)
+{
+	bool on;
+	int ret = kstrtobool(val, &on);
+
+	if (ret)
+		return ret;
+	if (!READ_ONCE(sa_inited)) {
+		WRITE_ONCE(sa_enabled, on);
+		return 0;
+	}
+	sa_set_enabled(on);
+	return 0;
+}
+
+static int sa_enabled_param_get(char *buf, const struct kernel_param *kp)
+{
+	return sysfs_emit(buf, "%d\n", READ_ONCE(sa_enabled) ? 1 : 0);
+}
+
+static const struct kernel_param_ops sa_enabled_param_ops = {
+	.set	= sa_enabled_param_set,
+	.get	= sa_enabled_param_get,
+};
+module_param_cb(enabled, &sa_enabled_param_ops, NULL, 0644);
+MODULE_PARM_DESC(enabled, "1 = per-thread affinity/uclamp rules active, 0 = off (all tasks restored)");
 
 /*
  * 刻意不提供 module_exit：restricted vendor hook 注册后无法反注册，
