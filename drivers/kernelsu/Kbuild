@@ -74,12 +74,12 @@ ifdef KBUILD_EXTMOD
 include $(KSU_SRC)/tools/ddk_compatible.mk
 endif
 
-# Pinned: BakaSU cac1e793 has 4586 commits -> 30000 + 4586 + 700.
-KSU_VERSION := 35286
+# Pinned: BakaSU 361fff86 has 4588 commits -> 30000 + 4588 + 700.
+KSU_VERSION := 35288
 
 # Pinned (vendored copy: git here would describe the kernel repo, not BakaSU).
 KSU_TAG_NAME    := v4.2.0-rc3
-KSU_COMMIT_SHA  := cac1e793
+KSU_COMMIT_SHA  := 361fff86
 KSU_BRANCH_NAME := main
 
 # call subst to process placeholders
