@@ -24,13 +24,15 @@
 #include <linux/cgroup.h>
 #include <linux/ioprio.h>
 #include <linux/kernfs.h>
+#include <linux/overflow.h>
+#include <linux/sched/mm.h>
 
 #include "elevator.h"
 #include "blk.h"
 #include "blk-mq.h"
 #include "blk-mq-sched.h"
 
-#define ADIOS_VERSION "3.3.0+fg5"
+#define ADIOS_VERSION "3.3.0+fg6"
 
 /* Android / HyperOS I/O levels (Arunika, "+fg"):
  *
@@ -78,6 +80,20 @@
  *   deadline;
  * - the I/O priority class is read on insert: at ->prepare_request()
  *   6.6 has not yet copied the bio's priority into the request.
+ *
+ * fg6 fixes:
+ * - each latency model aggregates its own samples (upstream shared one
+ *   set of buckets between read, write and discard, under per-model locks);
+ * - the slope subtracts the base once per sample, not once per update,
+ *   and is measured over the bytes above 4 KiB, as it is predicted; the
+ *   outlier buckets are continuous (4.3-5x the prediction landed above 5x);
+ * - xr_qi=0 takes effect after xr_qi was found;
+ * - the request data pool covers every scheduler tag, also after
+ *   nr_requests grows, so its GFP_ATOMIC allocation cannot fail;
+ * - cheaper dispatch: no locks for empty queues, and a deadline group is
+ *   handed to its last member (draining a group moved it every time);
+ * - a merged request keeps the more urgent level, and merges only resort
+ *   the deadline tree when the request's key changes.
  */
 
 /* Request Types:
@@ -289,6 +305,9 @@ struct latency_model {
 	struct lm_buckets __percpu *pcpu_buckets;
 	// Per-CPU snapshots for delta-based aggregation (accessed under update_lock)
 	struct lm_buckets __percpu *pcpu_snapshot;
+	/* fg6: this model's aggregated deltas (under update_lock); upstream
+	 * shared one set between all models */
+	struct lm_buckets *aggr;
 
 	u32 lm_shrink_at_kreqs;
 	u32 lm_shrink_at_gbytes;
@@ -364,7 +383,6 @@ struct adios_data {
 	u8  bq_batch_order[ADIOS_BQ_PAGES];
 	spinlock_t bq_lock;
 
-	struct lm_buckets *aggr_buckets;
 
 	struct latency_model latency_model[ADIOS_OPTYPES];
 	struct timer_list update_timer;
@@ -577,9 +595,18 @@ static bool lm_update_large_buckets(struct latency_model *model,
 		}
 	}
 
-	// Accumulate the average delay into the statistics
-	intercept = params->base;
-	if (sum_latency > intercept)
+	/*
+	 * fg6: what the slope explains is the latency above the base, which
+	 * every request in the sum has: subtract it once per request
+	 * (sum_weight), not once per update as upstream did - that left
+	 * (n - 1) bases in, so large requests were predicted slower than
+	 * they are. Below the base the sample says nothing about the slope.
+	 */
+	if (sum_latency <= 0 ||
+	    check_mul_overflow(params->base, sum_weight, &intercept) ||
+	    (u64)sum_latency <= intercept)
+		sum_latency = 0;	/* also a base written huge via sysfs */
+	else
 		sum_latency -= intercept;
 
 	params->large_sum_delay += sum_latency;
@@ -597,6 +624,7 @@ static void lm_reset_pcpu_buckets(struct latency_model *model) {
 		reset_buckets(per_cpu_ptr(model->pcpu_buckets, cpu));
 		reset_buckets(per_cpu_ptr(model->pcpu_snapshot, cpu));
 	}
+	reset_buckets(model->aggr);	/* fg6 */
 }
 
 // Update the latency model parameters and statistics
@@ -606,7 +634,7 @@ static void latency_model_update(
 	u64 small_weight, large_weight;
 	bool time_elapsed;
 	bool small_processed = false, large_processed = false;
-	struct lm_buckets *aggr = ad->aggr_buckets;
+	struct lm_buckets *aggr = model->aggr;
 	struct latency_bucket_small *asb;
 	struct latency_bucket_large *alb;
 	struct lm_buckets *pcpu_b, *snap;
@@ -631,33 +659,33 @@ static void latency_model_update(
 		snap   = per_cpu_ptr(model->pcpu_snapshot, cpu);
 
 		for (u8 i = 0; i < LM_LAT_BUCKET_COUNT; i++) {
-			u64 sw  = pcpu_b->small_bucket[i].sum_of_weights;
-			u64 sl  = pcpu_b->small_bucket[i].weighted_sum_latency;
+			/* fg6: the other CPU's counters are read without a lock and
+			 * can be seen at different times; add every delta, so what
+			 * a torn read misses now is counted on the next update
+			 * (upstream dropped a latency delta seen without weight) */
+			u64 sw  = READ_ONCE(pcpu_b->small_bucket[i].sum_of_weights);
+			u64 sl  = READ_ONCE(pcpu_b->small_bucket[i].weighted_sum_latency);
 			u64 dsw = sw - snap->small_bucket[i].sum_of_weights;
 			u64 dsl = sl - snap->small_bucket[i].weighted_sum_latency;
 			snap->small_bucket[i].sum_of_weights = sw;
 			snap->small_bucket[i].weighted_sum_latency = sl;
-			if (dsw) {
-				asb = &aggr->small_bucket[i];
-				asb->sum_of_weights += dsw;
-				asb->weighted_sum_latency += dsl;
-			}
+			asb = &aggr->small_bucket[i];
+			asb->sum_of_weights += dsw;
+			asb->weighted_sum_latency += dsl;
 
-			u64 lw  = pcpu_b->large_bucket[i].sum_of_weights;
-			u64 ll  = pcpu_b->large_bucket[i].weighted_sum_latency;
-			u64 lb  = pcpu_b->large_bucket[i].weighted_sum_block_size;
+			u64 lw  = READ_ONCE(pcpu_b->large_bucket[i].sum_of_weights);
+			u64 ll  = READ_ONCE(pcpu_b->large_bucket[i].weighted_sum_latency);
+			u64 lb  = READ_ONCE(pcpu_b->large_bucket[i].weighted_sum_block_size);
 			u64 dlw = lw - snap->large_bucket[i].sum_of_weights;
 			u64 dll = ll - snap->large_bucket[i].weighted_sum_latency;
 			u64 dlb = lb - snap->large_bucket[i].weighted_sum_block_size;
 			snap->large_bucket[i].sum_of_weights = lw;
 			snap->large_bucket[i].weighted_sum_latency = ll;
 			snap->large_bucket[i].weighted_sum_block_size = lb;
-			if (dlw) {
-				alb = &aggr->large_bucket[i];
-				alb->sum_of_weights += dlw;
-				alb->weighted_sum_latency += dll;
-				alb->weighted_sum_block_size += dlb;
-			}
+			alb = &aggr->large_bucket[i];
+			alb->sum_of_weights += dlw;
+			alb->weighted_sum_latency += dll;
+			alb->weighted_sum_block_size += dlb;
 		}
 	}
 
@@ -710,12 +738,18 @@ static void latency_model_update(
 static u8 lm_input_bucket_index(u64 measured, u64 predicted) {
 	u32 bucket_index;
 
+	/*
+	 * fg6: continuous and increasing: 0-2x -> 0-39, 2-5x -> 40-54,
+	 * 5x and more -> 55-63. Upstream's middle range ran to 70 (clamped
+	 * to 63) while 5x restarted at 55, so 4.3-5x sorted above 5x+.
+	 */
 	if (measured < predicted * 2)
 		bucket_index = div_u64((measured * 20), predicted);
 	else if (measured < predicted * 5)
-		bucket_index = div_u64((measured * 10), predicted) + 20;
+		bucket_index = div_u64((measured - predicted * 2) * 5,
+				       predicted) + 40;
 	else
-		bucket_index = div_u64((measured * 3), predicted) + 40;
+		bucket_index = div_u64(measured - predicted * 5, predicted) + 55;
 
 	if (bucket_index >= LM_LAT_BUCKET_COUNT)
 		bucket_index = LM_LAT_BUCKET_COUNT - 1;
@@ -767,8 +801,10 @@ static void latency_model_input(struct adios_data *ad,
 		buckets->large_bucket[bucket_index].sum_of_weights += weight;
 		buckets->large_bucket[bucket_index].weighted_sum_latency +=
 			latency * weight;
+		/* fg6: the slope is per KiB above LM_BLOCK_SIZE_THRESHOLD,
+		 * which is what latency_model_predict() multiplies it by */
 		buckets->large_bucket[bucket_index].weighted_sum_block_size +=
-			block_size * weight;
+			(u64)(block_size - LM_BLOCK_SIZE_THRESHOLD) * weight;
 
 		local_irq_restore(flags);
 	}
@@ -833,8 +869,12 @@ static inline u32 eval_adios_state(struct adios_data *ad, u32 shift)
 { return eval_this_adios_state(get_adios_state(ad), shift); }
 
 // Deadline tree key of a request in the tree: its quantized deadline
+static inline u64 adios_quantize_dl(u64 deadline) {
+	return deadline & ~((1ULL << ADIOS_QUANTUM_SHIFT) - 1);
+}
+
 static inline u64 adios_dl_key(struct adios_rq_data *rd) {
-	return rd->deadline & ~((1ULL << ADIOS_QUANTUM_SHIFT) - 1);
+	return adios_quantize_dl(rd->deadline);
 }
 
 // The group with tree key @key, or NULL
@@ -856,6 +896,44 @@ static struct dl_group *adios_find_dl_group(
 	return NULL;
 }
 
+/*
+ * fg6: the (unquantized) deadline @rq would get in the tree now; does not
+ * change @rq. Sets *@async to its tier.
+ */
+static u64 adios_rq_deadline(struct adios_data *ad, struct request *rq,
+			     bool *async) {
+	struct adios_rq_data *rd = get_rq_data(rq);
+	u64 deadline;
+	s64 shift;
+
+	/* fg5: remember the tier; the level shift below moves synchronous
+	 * deadlines too, so "deadline != start time" no longer tells it */
+	*async = !(rq->cmd_flags & REQ_SYNC);
+
+	/* Tier-2: Synchronous Requests
+	 * - Needs to be FIFO within a same optype
+	 * - Relaxed order between different optypes
+	 * - basically needs to be processed in early time */
+	deadline = rq->start_time_ns;
+
+	/* Tier-3: Aynchronous Requests
+	 * - Can be reordered and delayed freely */
+	if (*async) {
+		deadline += ad->latency_target[adios_optype(rq)];
+		if (!compliant(ad, ADIOS_CF_FIXORDER))
+			deadline += rd->pred_lat;
+	}
+
+	/* Level shift: urgent levels move earlier, background later; the
+	 * shifts are bounded, so no level can starve another. */
+	shift = READ_ONCE(ad->level_shift[rd->level]);
+	if (shift < 0)
+		deadline -= min((u64)-shift, deadline);
+	else
+		deadline += shift;
+	return deadline;
+}
+
 // Add a request to the deadline-sorted red-black tree
 static void add_to_dl_tree(
 		struct adios_data *ad, bool dl_idx, struct request *rq) {
@@ -867,34 +945,7 @@ static void add_to_dl_tree(
 	u64 deadline;
 	bool was_empty = RB_EMPTY_ROOT(&root->rb_root);
 
-	/* fg5: remember the tier; the level shift below moves synchronous
-	 * deadlines too, so "deadline != start time" no longer tells it */
-	rd->async_tier = !(rq->cmd_flags & REQ_SYNC);
-
-	/* Tier-2: Synchronous Requests
-	 * - Needs to be FIFO within a same optype
-	 * - Relaxed order between different optypes
-	 * - basically needs to be processed in early time */
-	rd->deadline = rq->start_time_ns;
-
-	/* Tier-3: Aynchronous Requests
-	 * - Can be reordered and delayed freely */
-	if (rd->async_tier) {
-		rd->deadline += ad->latency_target[adios_optype(rq)];
-		if (!compliant(ad, ADIOS_CF_FIXORDER))
-			rd->deadline += rd->pred_lat;
-	}
-
-	/* Level shift: urgent levels move earlier, background later; the
-	 * shifts are bounded, so no level can starve another. */
-	{
-		s64 shift = READ_ONCE(ad->level_shift[rd->level]);
-
-		if (shift < 0)
-			rd->deadline -= min((u64)-shift, rd->deadline);
-		else
-			rd->deadline += shift;
-	}
+	rd->deadline = adios_rq_deadline(ad, rq, &rd->async_tier);
 
 	// Now quantize the deadline (-> dlg->deadline == RB-Tree key)
 	deadline = adios_dl_key(rd);
@@ -948,8 +999,10 @@ static void del_from_dl_tree(
 	if (list_empty(&dlg->rqs)) {
 		rb_erase_cached(&dlg->node, root);
 	} else if (dlg == &rd->grp) {
-		/* fg5: the group lives in this request: move it to a member */
-		struct adios_rq_data *nrd = list_first_entry(&dlg->rqs,
+		/* fg5: the group lives in this request: move it to a member.
+		 * fg6: the last one - groups drain from the front, so the
+		 * first would get it back on the very next removal */
+		struct adios_rq_data *nrd = list_last_entry(&dlg->rqs,
 				struct adios_rq_data, dl_node);
 		struct dl_group *ng = &nrd->grp;
 
@@ -1074,10 +1127,14 @@ u32 get_qos_lvl(struct task_struct *task);	/* for symbol_get()'s typeof */
 #define ADIOS_XR_RETRY		(10 * HZ)
 
 static u32 (*adios_xr_get_qos(struct adios_data *ad))(struct task_struct *) {
-	u32 (*fn)(struct task_struct *) = READ_ONCE(ad->xr_get_qos);
+	u32 (*fn)(struct task_struct *);
 	unsigned long flags;
 
-	if (likely(fn) || !READ_ONCE(ad->xr_qi))
+	/* fg6: the switch first; with the lookup done, xr_qi=0 was ignored */
+	if (!READ_ONCE(ad->xr_qi))
+		return NULL;
+	fn = READ_ONCE(ad->xr_get_qos);
+	if (likely(fn))
 		return fn;
 	if (READ_ONCE(ad->xr_tries) >= ADIOS_XR_TRIES_MAX ||
 	    time_before(jiffies, READ_ONCE(ad->xr_next_try)))
@@ -1085,7 +1142,7 @@ static u32 (*adios_xr_get_qos(struct adios_data *ad))(struct task_struct *) {
 	if (!spin_trylock_irqsave(&ad->xr_lock, flags))
 		return NULL;
 	fn = ad->xr_get_qos;
-	if (!fn && ad->xr_tries < ADIOS_XR_TRIES_MAX &&
+	if (!fn && ad->xr_qi && ad->xr_tries < ADIOS_XR_TRIES_MAX &&
 	    !time_before(jiffies, ad->xr_next_try)) {
 		fn = symbol_get(get_qos_lvl);	/* holds a ref on xr_qi */
 		if (fn) {
@@ -1229,6 +1286,34 @@ static void adios_depth_updated(struct blk_mq_hw_ctx *hctx) {
 	/* per-level depths can go down to one tag per word, so tell sbitmap
 	 * the minimum (as 6.6's mq-deadline does) to keep wakeups correct */
 	sbitmap_queue_min_shallow_depth(&tags->bitmap_tags, 1);
+
+	/*
+	 * fg6: adios_prepare_request() allocates with GFP_ATOMIC and cannot
+	 * handle failure, so keep one reserved element per scheduler tag that
+	 * exists: then the pool can never run dry. Use the allocated tags, not
+	 * the current depth: for shared tags 6.6 resizes the depth only after
+	 * this call, so a raised nr_requests is not visible here yet (shared
+	 * tags are allocated at MAX_SCHED_RQ: 2048 x 128 B). Per-hctx tags
+	 * need one set per hardware queue. Grow only; this context may sleep,
+	 * but runs with this queue frozen (elevator switch, nr_requests), so
+	 * allocate without I/O: reclaim writing back to this device would
+	 * wait for the freeze (as the block layer's own GFP_NOIO here).
+	 */
+	{
+		unsigned int need = tags->nr_tags;
+
+		if (!blk_mq_is_shared_tags(q->tag_set->flags))
+			need *= q->nr_hw_queues;
+		if (need > ad->rq_data_pool->min_nr) {
+			unsigned int noio = memalloc_noio_save();
+			int err = mempool_resize(ad->rq_data_pool, need);
+
+			memalloc_noio_restore(noio);
+			if (err)
+				pr_warn("adios: cannot grow the request data pool to %u\n",
+					need);
+		}
+	}
 }
 
 /*
@@ -1248,18 +1333,38 @@ static void adios_refresh_rq_size(struct adios_data *ad, struct request *rq) {
 		rd->pred_lat = ad->lat_model_latency_limit;
 }
 
+/*
+ * fg6: @rq in the deadline tree grew by a merge: refresh its size and
+ * prediction, and move it in the tree only if its key changes. Upstream
+ * removed and re-added it on every merge, which also sent it to the back
+ * of its deadline group.
+ */
+static void adios_reposition_merged(struct adios_data *ad, struct request *rq) {
+	struct adios_rq_data *rd = get_rq_data(rq);
+	bool dl_idx = adios_optype_not_read(rq);
+	u64 old_key = adios_dl_key(rd);
+	u64 deadline;
+	bool async;
+
+	adios_refresh_rq_size(ad, rq);
+	deadline = adios_rq_deadline(ad, rq, &async);
+	if (adios_quantize_dl(deadline) == old_key) {
+		rd->deadline = deadline;	/* same key, same place */
+		rd->async_tier = async;
+		return;
+	}
+	del_from_dl_tree(ad, dl_idx, rq);	/* found by the old key */
+	add_to_dl_tree(ad, dl_idx, rq);
+}
+
 // Handle request merging after a merge operation
 static void adios_request_merged(struct request_queue *q, struct request *req,
 				  enum elv_merge type) {
-	bool dl_idx = adios_optype_not_read(req);
 	struct adios_data *ad = q->elevator->elevator_data;
 
 	if (WARN_ON_ONCE(!get_rq_data(req)->on_dl_tree))
 		return;
-	// Reposition request in the deadline-sorted tree
-	del_from_dl_tree(ad, dl_idx, req);
-	adios_refresh_rq_size(ad, req);
-	add_to_dl_tree(ad, dl_idx, req);
+	adios_reposition_merged(ad, req);
 }
 
 // Handle merging of requests after one has been merged into another
@@ -1267,6 +1372,7 @@ static void adios_merged_requests(struct request_queue *q, struct request *req,
 				   struct request *next) {
 	struct adios_data *ad = q->elevator->elevator_data;
 	struct adios_rq_data *rd = get_rq_data(req);
+	u8 next_level = get_rq_data(next)->level;
 
 	lockdep_assert_held(&ad->lock);
 
@@ -1277,11 +1383,20 @@ static void adios_merged_requests(struct request_queue *q, struct request *req,
 	 * while it is in the deadline tree; once batched it counts as in
 	 * flight and completion must subtract the pred_lat it was added with. */
 	if (rd->on_dl_tree) {
+		/* fg6: the merged request serves both submitters: keep the
+		 * more urgent level. The key still holds the old level's
+		 * deadline, so the tree lookup in the resort finds it. */
+		bool more_urgent = next_level < rd->level;
 		bool dl_idx = adios_optype_not_read(req);
 
-		del_from_dl_tree(ad, dl_idx, req);
-		adios_refresh_rq_size(ad, req);
-		add_to_dl_tree(ad, dl_idx, req);
+		if (more_urgent) {
+			del_from_dl_tree(ad, dl_idx, req);
+			rd->level = next_level;
+			adios_refresh_rq_size(ad, req);
+			add_to_dl_tree(ad, dl_idx, req);
+		} else {
+			adios_reposition_merged(ad, req);
+		}
 	}
 }
 
@@ -1732,6 +1847,11 @@ static inline bool bq_page_has_rq(u32 bq_state, bool page) {
 static struct request *dispatch_from_bq(struct adios_data *ad) {
 	struct request *rq;
 
+	/* fg6: nothing batched and nothing to batch: skip the lock */
+	if (!(get_adios_state(ad) &
+	      ((0x3U << ADIOS_STATE_DL) | (0x3U << ADIOS_STATE_BQ))))
+		return NULL;
+
 	guard(spinlock_irqsave)(&ad->bq_lock);
 
 	u32 state = get_adios_state(ad);
@@ -1773,6 +1893,11 @@ static struct request *dispatch_from_bq(struct adios_data *ad) {
 // Dispatch a request from the priority queue
 static struct request *dispatch_from_pq(struct adios_data *ad) {
 	struct request *rq = NULL;
+
+	/* fg6: usually empty; check without the lock (an insert that races
+	 * this runs the hardware queue again) */
+	if (!eval_adios_state(ad, ADIOS_STATE_PQ))
+		return NULL;
 
 	guard(spinlock_irqsave)(&ad->pq_lock);
 	u32 pq_state = eval_adios_state(ad, ADIOS_STATE_PQ);
@@ -1860,8 +1985,12 @@ static struct request *adios_dispatch_request(struct blk_mq_hw_ctx *hctx) {
 
 	// Nothing batched: urgent reads need no cap
 	rq = dispatch_from_fg(ad);
-	if (rq)
+	if (rq) {
+		/* fg6: nothing was waiting, so start a new streak; a streak
+		 * left at the cap sent every read through the batch lock */
+		WRITE_ONCE(ad->fg_streak, 1);
 		goto found;
+	}
 
 	return NULL;
 found:
@@ -2049,16 +2178,10 @@ static int adios_init_sched(struct request_queue *q, struct elevator_type *e) {
 		for (optype = 0; optype < ADIOS_OPTYPES; optype++)
 			INIT_LIST_HEAD(&ad->batch_queue[page][optype]);
 
-	ad->aggr_buckets = kzalloc(sizeof(*ad->aggr_buckets), GFP_KERNEL);
-	if (!ad->aggr_buckets) {
-		pr_err("adios: Failed to allocate aggregation buckets\n");
-		goto destroy_rq_data_pool;
-	}
-
 	ad->pcpu_completion = alloc_percpu(struct adios_pcpu_completion);
 	if (!ad->pcpu_completion) {
 		pr_err("adios: Failed to allocate per-CPU completion data\n");
-		goto free_aggr_buckets;
+		goto destroy_rq_data_pool;
 	}
 
 	for (optype = 0; optype < ADIOS_OPTYPES; optype++) {
@@ -2084,6 +2207,15 @@ static int adios_init_sched(struct request_queue *q, struct elevator_type *e) {
 		model->pcpu_snapshot = alloc_percpu(struct lm_buckets);
 		if (!model->pcpu_snapshot) {
 			pr_err("adios: Failed to allocate per-CPU snapshot\n");
+			free_percpu(model->pcpu_buckets);
+			kfree(params);
+			goto free_buckets;
+		}
+
+		model->aggr = kzalloc(sizeof(*model->aggr), GFP_KERNEL);
+		if (!model->aggr) {
+			pr_err("adios: Failed to allocate aggregation buckets\n");
+			free_percpu(model->pcpu_snapshot);
 			free_percpu(model->pcpu_buckets);
 			kfree(params);
 			goto free_buckets;
@@ -2173,12 +2305,11 @@ free_buckets:
 	while (optype-- > 0) {
 		struct latency_model *prev_model = &ad->latency_model[optype];
 		kfree(rcu_access_pointer(prev_model->params));
+		kfree(prev_model->aggr);
 		free_percpu(prev_model->pcpu_snapshot);
 		free_percpu(prev_model->pcpu_buckets);
 	}
 	free_percpu(ad->pcpu_completion);
-free_aggr_buckets:
-	kfree(ad->aggr_buckets);
 destroy_rq_data_pool:
 	mempool_destroy(ad->rq_data_pool);
 destroy_rq_data_cache:
@@ -2208,6 +2339,7 @@ static void adios_exit_sched(struct elevator_queue *e) {
 		RCU_INIT_POINTER(model->params, NULL);
 		kfree_rcu(params, rcu);
 
+		kfree(model->aggr);
 		free_percpu(model->pcpu_snapshot);
 		free_percpu(model->pcpu_buckets);
 	}
@@ -2218,7 +2350,6 @@ static void adios_exit_sched(struct elevator_queue *e) {
 	if (ad->xr_get_qos)
 		symbol_put(get_qos_lvl);	/* drop our ref on xr_qi */
 	free_percpu(ad->pcpu_completion);
-	kfree(ad->aggr_buckets);
 
 	mempool_destroy(ad->rq_data_pool);
 	kmem_cache_destroy(ad->rq_data_cache);
@@ -2290,7 +2421,6 @@ static ssize_t adios_lat_model_##name##_store( \
 	if (ret != 2) \
 		return -EINVAL; \
 	sideload_latency_model(model, base, slope); \
-	reset_buckets(ad->aggr_buckets); \
 	return count; \
 } \
 static ssize_t adios_lat_target_##name##_show( \
@@ -2476,8 +2606,6 @@ static ssize_t adios_reset_lat_model_store(
 			sideload_latency_model(model, params[i][0], params[i][1]);
 		}
 	}
-	reset_buckets(ad->aggr_buckets);
-
 	return count;
 }
 
