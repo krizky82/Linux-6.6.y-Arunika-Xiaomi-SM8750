@@ -59,6 +59,21 @@ static int zram_major;
 static bool xring_ready;
 #endif
 static const char *default_compressor = CONFIG_ZRAM_DEF_COMP;
+/*
+ * Arunika: default secondary (recompression) algorithm, so idle pages can be
+ * recompressed without setting recomp_algorithm before disksize (Android's
+ * init sets disksize early, and the store refuses once it is set).
+ * zram.recomp_algorithm="" leaves it unset; sysfs before disksize overrides.
+ */
+static char *default_recompressor = "zstd";
+module_param_named(recomp_algorithm, default_recompressor, charp, 0444);
+MODULE_PARM_DESC(recomp_algorithm, "Default recompression algorithm (priority 1), empty for none");
+
+/* statically defined algorithm names are never freed */
+static bool zram_alg_is_static(const char *alg)
+{
+	return alg == default_compressor || alg == default_recompressor;
+}
 
 /* Module params (documentation at end) */
 static unsigned int num_devices = 1;
@@ -1178,10 +1193,20 @@ static ssize_t max_comp_streams_store(struct device *dev,
 static void comp_algorithm_set(struct zram *zram, u32 prio, const char *alg)
 {
 	/* Do not free statically defined compression algorithms */
-	if (zram->comp_algs[prio] != default_compressor)
+	if (!zram_alg_is_static(zram->comp_algs[prio]))
 		kfree(zram->comp_algs[prio]);
 
 	zram->comp_algs[prio] = alg;
+}
+
+static void zram_set_default_comps(struct zram *zram)
+{
+	comp_algorithm_set(zram, ZRAM_PRIMARY_COMP, default_compressor);
+#ifdef CONFIG_ZRAM_MULTI_COMP
+	if (default_recompressor && *default_recompressor &&
+	    zcomp_available_algorithm(default_recompressor))
+		comp_algorithm_set(zram, ZRAM_SECONDARY_COMP, default_recompressor);
+#endif
 }
 
 static void comp_params_reset(struct zram *zram, u32 prio)
@@ -2519,13 +2544,13 @@ static void zram_destroy_comps(struct zram *zram)
 
 	for (prio = ZRAM_PRIMARY_COMP; prio < ZRAM_MAX_COMPS; prio++) {
 		/* Do not free statically defined compression algorithms */
-		if (zram->comp_algs[prio] != default_compressor)
+		if (!zram_alg_is_static(zram->comp_algs[prio]))
 			kfree(zram->comp_algs[prio]);
 		zram->comp_algs[prio] = NULL;
 	}
 
 	zram_comp_params_reset(zram);
-	comp_algorithm_set(zram, ZRAM_PRIMARY_COMP, default_compressor);
+	zram_set_default_comps(zram);
 }
 
 static void zram_reset_device(struct zram *zram)
@@ -2820,7 +2845,7 @@ static int zram_add(void)
 	snprintf(zram->disk->disk_name, 16, "zram%d", device_id);
 	atomic_set(&zram->pp_in_progress, 0);
 	zram_comp_params_reset(zram);
-	comp_algorithm_set(zram, ZRAM_PRIMARY_COMP, default_compressor);
+	zram_set_default_comps(zram);
 
 	/* code002: 6.11 之前没有 queue_limits，改用 blk_queue_* 逐个设置 */
 	blk_queue_flag_set(QUEUE_FLAG_NONROT, zram->disk->queue);
