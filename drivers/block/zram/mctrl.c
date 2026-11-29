@@ -82,16 +82,18 @@ static void mctrl_score_update(struct memcg_ctrl *mctrl)
 
 	write_lock_irqsave(&mctrl_lock, flags);
 
+	/* Arunika: off the list first, see mctrl_level_update() */
+	list_del_init(&mctrl->list);
 	list_for_each(cur, &score_head) {
 		cur_mctrl = list_entry(cur, struct memcg_ctrl, list);
 
 		if (mctrl->score > cur_mctrl->score)
 			break;
 	}
-	list_move_tail(&mctrl->list, cur);
+	list_add_tail(&mctrl->list, cur);
 #ifdef CONFIG_XRING_SMART_CACHE
 	if (mctrl->level != 0) {
-		cache_memcgs[mctrl->level - 1] = 0;
+		WRITE_ONCE(cache_memcgs[mctrl->level - 1], NULL);
 		mctrl->level = 0;
 	}
 #endif
@@ -166,7 +168,7 @@ static void mctrl_list_del_init(struct memcg_ctrl *mctrl)
 
 #ifdef CONFIG_XRING_SMART_CACHE
 	if (mctrl->level != 0) {
-		cache_memcgs[mctrl->level - 1] = 0;
+		WRITE_ONCE(cache_memcgs[mctrl->level - 1], NULL);
 		mctrl->level = 0;
 	}
 #endif
@@ -289,12 +291,13 @@ static u64 mctrl_score_read(struct cgroup_subsys_state *css,
 }
 
 #ifdef CONFIG_XRING_SMART_CACHE
+/* Arunika: under rcu_read_lock() (or mctrl_lock); level 0 is not a cache */
 struct mem_cgroup *get_cache_memcg(unsigned int level)
 {
-	if (level > MEMCG_LEVEL_MAX)
+	if (!level || level > MEMCG_LEVEL_MAX)
 		return NULL;
 
-	return cache_memcgs[level - 1];
+	return READ_ONCE(cache_memcgs[level - 1]);
 }
 
 static int mctrl_level_update(struct mem_cgroup *memcg, unsigned int level)
@@ -307,19 +310,36 @@ static int mctrl_level_update(struct mem_cgroup *memcg, unsigned int level)
 
 	write_lock_irqsave(&mctrl_lock, flags);
 
+	/* Arunika: writing the level it already has is not an error */
+	if (cache_memcgs[level - 1] == memcg)
+		goto unlock;
 	if (cache_memcgs[level - 1]) {
 		ret = -EBUSY;
 		goto unlock;
 	}
+	/*
+	 * Arunika: moving to another level must free the old slot, or it
+	 * keeps pointing at this memcg after offline (which only clears the
+	 * slot of the current level).
+	 */
+	if (mctrl->level)
+		WRITE_ONCE(cache_memcgs[mctrl->level - 1], NULL);
 
+	/*
+	 * Arunika: take it off its list before searching: a memcg already on
+	 * level_head with a lower level stopped the search at its own entry,
+	 * and list_move_tail(entry, entry) corrupted the list (kernel BUG on
+	 * the first level change, e.g. 1 -> 2).
+	 */
+	list_del_init(&mctrl->list);
 	list_for_each(cur, &level_head) {
 		cur_mctrl = list_entry(cur, struct memcg_ctrl, list);
 
 		if (level > cur_mctrl->level)
 			break;
 	}
-	list_move_tail(&mctrl->list, cur);
-	cache_memcgs[level - 1] = memcg;
+	list_add_tail(&mctrl->list, cur);
+	WRITE_ONCE(cache_memcgs[level - 1], memcg);
 	mctrl->level = level;
 unlock:
 	write_unlock_irqrestore(&mctrl_lock, flags);
@@ -348,9 +368,9 @@ static int mctrl_level_write(struct cgroup_subsys_state *css,
 	if (val == 0)
 		mctrl_score_update(mctrl);
 	else
-		mctrl_level_update(memcg, val);
+		ret = mctrl_level_update(memcg, val);	/* Arunika: was dropped */
 
-	return 0;
+	return val ? ret : 0;
 }
 
 static u64 mctrl_level_read(struct cgroup_subsys_state *css,

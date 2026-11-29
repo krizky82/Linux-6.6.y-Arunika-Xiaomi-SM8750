@@ -51,6 +51,16 @@ PAGEFLAG(OemReserved4, oem_reserved_4, PF_HEAD)
 
 #define FILE_SHRINK_TIMEOUT (5 * HZ)
 
+/*
+ * Arunika: vendor hooks run with preemption off, and the lruvec scans hold
+ * lru_lock with interrupts off. Isolate in batches and bound the work one
+ * vh_shrink_node() call may do, so a large smart-cache memcg cannot stall
+ * IRQs and preemption for tens of milliseconds; reclaim calls the hook
+ * again, so the rest is done on later passes.
+ */
+#define SC_ISOLATE_BATCH	SWAP_CLUSTER_MAX
+#define SC_MAX_SCAN_PER_CALL	(16 * SWAP_CLUSTER_MAX)
+
 struct smart_cache_info {
 	bool enable;
 
@@ -71,6 +81,14 @@ void folio_putback_lru(struct folio *folio)
 
 static bool sc_isolate_folio(struct lruvec *lruvec, struct folio *folio)
 {
+	/*
+	 * Arunika: an unevictable (mlocked) folio is not on a list, and its
+	 * folio->lru holds mlock_count: putting it on our list would
+	 * overwrite that. Leave it alone.
+	 */
+	if (folio_test_unevictable(folio))
+		return false;
+
 	if (!folio_test_lru(folio)) {
 		sci.isolate_lru_fail_cnt++;
 		pr_debug("SC: isolate_lru_fail_cnt=%lu\n", sci.isolate_lru_fail_cnt);
@@ -103,39 +121,50 @@ static unsigned long sc_shrink_lruvec(struct mem_cgroup *memcg,
 	LIST_HEAD(dst);
 	unsigned long nr_scan = 0;
 	unsigned long nr_move = 0;
+	bool more = true;
 
-	spin_lock_irq(&lruvec->lru_lock);
-	for (lru = LRU_INACTIVE_FILE; lru <= LRU_ACTIVE_FILE; lru++) {
-		src = &lruvec->lists[lru];
+	nr_to_scan = min_t(unsigned long, nr_to_scan, SC_MAX_SCAN_PER_CALL);
+	while (more && nr_scan < nr_to_scan) {
+		unsigned long batch = 0;
 
-		while (nr_scan < nr_to_scan && !list_empty(src)) {
-			struct folio *folio;
+		more = false;
+		spin_lock_irq(&lruvec->lru_lock);
+		for (lru = LRU_INACTIVE_FILE; lru <= LRU_ACTIVE_FILE; lru++) {
+			src = &lruvec->lists[lru];
 
-			folio = lru_to_folio(src);
-			nr_scan += folio_nr_pages(folio);
+			while (nr_scan < nr_to_scan && batch < SC_ISOLATE_BATCH &&
+			       !list_empty(src)) {
+				struct folio *folio;
 
-			if (sc_isolate_folio(lruvec, folio))
-				list_add(&folio->lru, &dst);
-			else
-				list_move(&folio->lru, src);
+				folio = lru_to_folio(src);
+				nr_scan += folio_nr_pages(folio);
+				batch++;
+
+				if (sc_isolate_folio(lruvec, folio))
+					list_add(&folio->lru, &dst);
+				else
+					list_move(&folio->lru, src);
+			}
+			if (!list_empty(src))
+				more = true;
 		}
-	}
-	spin_unlock_irq(&lruvec->lru_lock);
+		spin_unlock_irq(&lruvec->lru_lock);
 
-	while (!list_empty(&dst)) {
-		folio = lru_to_folio(&dst);
-		list_del(&folio->lru);
+		while (!list_empty(&dst)) {
+			folio = lru_to_folio(&dst);
+			list_del(&folio->lru);
 
-		if (!folio_trylock(folio))
-			goto put;
+			if (!folio_trylock(folio))
+				goto put;
 
-		if (!mem_cgroup_move_account(folio, true,
-					     memcg, root_mem_cgroup))
-			nr_move += folio_nr_pages(folio);
+			if (!mem_cgroup_move_account(folio, folio_test_large(folio),
+						     memcg, root_mem_cgroup))
+				nr_move += folio_nr_pages(folio);
 
-		folio_unlock(folio);
+			folio_unlock(folio);
 put:
-		folio_putback_lru(folio);
+			folio_putback_lru(folio);
+		}
 	}
 
 	pr_debug("scan %lu move %lu", nr_scan, nr_move);
@@ -152,45 +181,51 @@ static unsigned long sc_shrink_mglruvec(struct mem_cgroup *memcg, struct lruvec 
 	int nr_move = 0;
 	unsigned long nr_scan = 0;
 	unsigned long seq;
+	bool more = true;
 
-	spin_lock_irq(&lruvec->lru_lock);
-	for (seq = lruvec->lrugen.min_seq[LRU_GEN_FILE]; seq <= lruvec->lrugen.max_seq; seq++) {
-		gen = seq % MAX_NR_GENS;
-		for (zone = MAX_NR_ZONES - 1; zone >= 0; zone--) {
-			src = &lruvec->lrugen.folios[gen][LRU_GEN_FILE][zone];
-			while (nr_scan < nr_to_scan && !list_empty(src)) {
-				folio = lru_to_folio(src);
-				nr_scan += folio_nr_pages(folio);
+	nr_to_scan = min_t(unsigned long, nr_to_scan, SC_MAX_SCAN_PER_CALL);
+	while (more && nr_scan < nr_to_scan) {
+		unsigned long batch = 0;
 
-				if (sc_isolate_folio(lruvec, folio))
-					list_add(&folio->lru, &dst);
-				else {
-					pr_debug("SC: sc_isolate_folio fail, nr_move=%d\n", nr_move);
+		more = false;
+		spin_lock_irq(&lruvec->lru_lock);
+		for (seq = lruvec->lrugen.min_seq[LRU_GEN_FILE];
+		     seq <= lruvec->lrugen.max_seq; seq++) {
+			gen = seq % MAX_NR_GENS;
+			for (zone = MAX_NR_ZONES - 1; zone >= 0; zone--) {
+				src = &lruvec->lrugen.folios[gen][LRU_GEN_FILE][zone];
+				while (nr_scan < nr_to_scan &&
+				       batch < SC_ISOLATE_BATCH && !list_empty(src)) {
+					folio = lru_to_folio(src);
+					nr_scan += folio_nr_pages(folio);
+					batch++;
 
-					list_move(&folio->lru, src);
+					if (sc_isolate_folio(lruvec, folio))
+						list_add(&folio->lru, &dst);
+					else
+						list_move(&folio->lru, src);
 				}
+				if (!list_empty(src))
+					more = true;
 			}
 		}
-	}
-	spin_unlock_irq(&lruvec->lru_lock);
+		spin_unlock_irq(&lruvec->lru_lock);
 
-	while (!list_empty(&dst)) {
-		folio = lru_to_folio(&dst);
-		list_del(&folio->lru);
+		while (!list_empty(&dst)) {
+			folio = lru_to_folio(&dst);
+			list_del(&folio->lru);
 
-		if (!folio_trylock(folio)) {
-			pr_debug("SC: folio_trylock fail, nr_move=%d\n", nr_move);
+			if (!folio_trylock(folio))
+				goto put;
 
-			goto put;
-		}
+			if (!mem_cgroup_move_account(folio, folio_test_large(folio),
+						     memcg, root_mem_cgroup))
+				nr_move += folio_nr_pages(folio);
 
-		if (!mem_cgroup_move_account(folio, true, memcg, root_mem_cgroup))
-			nr_move += folio_nr_pages(folio);
-
-		folio_unlock(folio);
-
+			folio_unlock(folio);
 put:
-		folio_putback_lru(folio);
+			folio_putback_lru(folio);
+		}
 	}
 
 	pr_debug("SC: nr_move=%d\n", nr_move);
@@ -293,9 +328,6 @@ static bool sc_skip_reclaim(struct mem_cgroup *memcg)
 		return false;
 
 	mctrl = MEMCG_OEM_DATA(memcg);
-
-	pr_debug("SC: level=%u\n", mctrl->level);
-
 	if (mctrl && mctrl->level)
 		return false;
 
@@ -334,6 +366,11 @@ static void vh_filemap_add_folio(void *data, struct address_space *mapping,
 	if (!(mapping->host->i_state & I_CACHE_LEVEL_MASK))
 		return;
 
+	/* Arunika: folio->private is borrowed until the charge hook; never
+	 * overwrite something a filesystem attached */
+	if (folio->private)
+		return;
+
 	/* mark cache folio */
 	folio_set_oem_reserved_4(folio);
 	/* HACK: set mapping to pass parameter temporarily */
@@ -361,8 +398,10 @@ static void vh_mem_cgroup_charge(void *data, struct folio *folio,
 	if (level == MEMCG_LEVEL_MAX + 1)
 		goto out;
 
-	cache_memcg = get_cache_memcg(level);
+	/* Arunika: read the slot under RCU: memcgs are freed after a grace
+	 * period, and offline clears the slot first */
 	rcu_read_lock();
+	cache_memcg = get_cache_memcg(level);
 	if (cache_memcg && css_tryget_online(&cache_memcg->css)) {
 		css_put(&(*memcg)->css);
 		*memcg = cache_memcg;
@@ -446,8 +485,17 @@ static void sc_unregister_hooks(void)
 static struct inode *sc_get_inode(struct file *filp)
 {
 	struct inode *inode = file_inode(filp);
+	int depth = 0;
 
+	/*
+	 * Arunika: only an opened regular overlayfs file keeps the real file
+	 * in private_data (a directory keeps an ovl_dir_file, an O_PATH fd
+	 * nothing): check before following it, and bound the stacking.
+	 */
 	while (inode->i_sb->s_magic == OVERLAYFS_SUPER_MAGIC) {
+		if (!S_ISREG(inode->i_mode) || (filp->f_mode & FMODE_PATH) ||
+		    !filp->private_data || ++depth > FILESYSTEM_MAX_STACK_DEPTH)
+			return NULL;
 		filp = filp->private_data;
 		inode = file_inode(filp);
 	}
@@ -508,21 +556,36 @@ static unsigned int sc_find_get_entries(struct address_space *mapping, pgoff_t s
 
 static int sc_file_shrink_folio(struct folio *folio, struct list_head *list)
 {
-	struct lruvec *lruvec = folio_lruvec(folio);
-	struct mem_cgroup *memcg = folio_memcg(folio);
+	struct mem_cgroup *memcg;
 
 	pr_debug("SC: shrink folio\n");
 
 	if (list) {
-		spin_lock_irq(&lruvec->lru_lock);
-		if (sc_isolate_folio(lruvec, folio) == false) {
+		struct lruvec *lruvec;
+		bool isolated;
+
+		/*
+		 * Arunika: lock the lruvec the folio is on and re-check it
+		 * under the lock (what folio_lruvec_lock_irq() does, not
+		 * exported): reading folio_lruvec() unlocked and locking that
+		 * could take another lruvec's lock if the folio moved memcg.
+		 */
+		rcu_read_lock();
+		for (;;) {
+			lruvec = folio_lruvec(folio);
+			spin_lock_irq(&lruvec->lru_lock);
+			if (likely(lruvec == folio_lruvec(folio)))
+				break;
 			spin_unlock_irq(&lruvec->lru_lock);
+		}
+		rcu_read_unlock();
+		isolated = sc_isolate_folio(lruvec, folio);
+		if (isolated)
+			list_add(&folio->lru, list);	/* ref from sc_isolate_folio */
+		spin_unlock_irq(&lruvec->lru_lock);
+		if (!isolated) {
 			pr_debug("SC: sc_isolate_folio fail, skip\n");
 			return 0;
-		} else {
-			/* folio get by sc_isolate_folio */
-			list_add(&folio->lru, list);
-			spin_unlock_irq(&lruvec->lru_lock);
 		}
 	}
 
@@ -531,7 +594,17 @@ static int sc_file_shrink_folio(struct folio *folio, struct list_head *list)
 		return -1;
 	}
 
-	if (mem_cgroup_move_account(folio, true, memcg, root_mem_cgroup)) {
+	/* isolated and locked: its memcg is stable now */
+	memcg = folio_memcg(folio);
+	if (!memcg || mem_cgroup_is_root(memcg)) {
+		list_del(&folio->lru);
+		folio_unlock(folio);
+		folio_putback_lru(folio);
+		return 0;
+	}
+
+	if (mem_cgroup_move_account(folio, folio_test_large(folio), memcg,
+				    root_mem_cgroup)) {
 		sci.memcg_move_fail_cnt++;
 		pr_debug("SC: mem_cgroup_move_account fail, try after, memcg_move_fail_cnt=%lu\n", sci.memcg_move_fail_cnt);
 		folio_unlock(folio);
@@ -591,11 +664,15 @@ static void sc_file_shrink(struct inode *inode, pgoff_t start, pgoff_t end)
 			if (xa_is_value(folio))
 				continue;
 			memcg = folio_memcg(folio);
+			/* Arunika: may be uncharged by now (truncated) */
+			if (!memcg)
+				continue;
 			mctrl = MEMCG_OEM_DATA(memcg);
 			if (!mctrl) {
 				pr_debug("SC: mctrl is null\n");
 				continue;
-			} else if (mctrl->level >= MEMCG_LEVEL_MAX || mctrl->level <= 0) {
+			/* Arunika: levels are 1..MEMCG_LEVEL_MAX, ">=" skipped level 3 */
+			} else if (mctrl->level > MEMCG_LEVEL_MAX || mctrl->level <= 0) {
 				pr_debug("SC: level=%u\n", mctrl->level);
 				continue;
 			} else
@@ -790,8 +867,10 @@ int smart_cache_init(void)
 	int ret = 0;
 
 	ret = sysfs_create_group(kernel_kobj, &smart_cache_attr_group);
-	if (ret)
+	if (ret) {
 		pr_err("add smart_cache sysfs fail %d\n", ret);
+		return ret;	/* Arunika: removed an uncreated group later */
+	}
 
 	ret = sc_register_hooks();
 	if (ret) {
