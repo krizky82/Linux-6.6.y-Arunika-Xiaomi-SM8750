@@ -91,12 +91,11 @@ u64 bore_credit_ns(struct task_struct *p)
 
 	if (p->se.credit_sleep) {
 		slept = rq_clock(task_rq(p)) - p->se.credit_sleep;
-		if ((s64)slept > 0) {
-			p->se.credit_sleep = 0;
+		/* used once: a stale stamp (clock of another rq seen behind it)
+		 * would otherwise turn a later short sleep into the full cap */
+		p->se.credit_sleep = 0;
+		if ((s64)slept > 0)
 			credit = slept < cap ? slept : cap;
-		} else {
-			slept = 0;
-		}
 	}
 
 	return credit;
@@ -131,17 +130,21 @@ static inline u32 binary_smooth(u32 new, u32 old) {
  * A queued task is re-weighted through reweight_entity(), with its rq lock
  * held; that may call update_curr() for the running task, which would come
  * back here through update_curr_bore(): stop_update breaks the recursion.
- * A task that is not queued (a new child in task_fork_bore(), which runs
- * without any rq lock, or a sleeper) only gets its weight set, as upstream:
- * reweight_entity() would also touch the cfs_rq's load averages.
+ * A task that is not queued only gets its weight set, as upstream - right
+ * for a new child in task_fork_bore() (no rq lock, not attached to a cfs_rq
+ * yet). @attached: the caller holds the task's rq lock and the task is
+ * attached (a sleeper on toggle, or a class switch): re-weight it through
+ * reweight_entity() like set_user_nice() does, so its saved lag and its
+ * blocked load are rescaled too (setting only the weight left a sleeper
+ * with a lag sized for the old weight).
  */
-static void reweight_task_by_prio(struct task_struct *p, int prio) {
+static void reweight_task_by_prio(struct task_struct *p, int prio, bool attached) {
 	if (task_has_idle_policy(p)) return;
 
 	struct sched_entity *se = &p->se;
 	unsigned long weight = scale_load(sched_prio_to_weight[prio]);
 
-	if (se->on_rq) {
+	if (se->on_rq || attached) {
 		se->bore.stop_update = true;
 		reweight_entity(cfs_rq_of(se), se, weight);
 		se->bore.stop_update = false;
@@ -172,7 +175,7 @@ static void update_penalty(struct task_struct *p) {
 
 	u8 new_prio = effective_prio_bore(p);
 	if (new_prio != prev_prio)
-		reweight_task_by_prio(p, new_prio);
+		reweight_task_by_prio(p, new_prio, false);
 }
 
 void update_curr_bore(struct task_struct *p, u64 delta_exec) {
@@ -228,7 +231,9 @@ static inline u32 count_children_upto2(struct task_struct *p) {
 static inline bool burst_cache_expired(struct bore_bc *bc, u64 now) {
 	struct bore_bc bc_val = { .value = READ_ONCE(bc->value) };
 	u64 timestamp = (u64)bc_val.timestamp << BORE_BC_TIMESTAMP_SHIFT;
-	return now - timestamp > (u64)sched_burst_cache_lifetime;
+	/* signed: a fork with a slightly older start_time than the stamp
+	 * must not see an underflowed age and rescan */
+	return (s64)(now - timestamp) > (s64)sched_burst_cache_lifetime;
 }
 
 static void update_burst_cache(struct bore_bc *bc,
@@ -349,10 +354,19 @@ static u32 inherit_from_thread_group(struct task_struct *p, u64 now) {
  */
 void task_fork_bore(struct task_struct *p,
 		    struct task_struct *parent, u64 clone_flags, u64 now) {
-	if (!static_branch_likely(&sched_bore_key) || !task_is_bore_eligible(p)) return;
-
 	struct sched_entity *se = &p->se;
 	u32 inherited_penalty;
+
+	if (!static_branch_likely(&sched_bore_key)) {
+		/* dup_task_struct() copied the parent's state: drop it, or it
+		 * comes back as a stale penalty when BORE is turned on */
+		se->bore.prev_penalty = 0;
+		se->bore.curr_penalty = 0;
+		se->bore.penalty = 0;
+		se->burst_time = 0;
+		return;
+	}
+	if (!task_is_bore_eligible(p)) return;
 
 	if (clone_flags & CLONE_THREAD) {
 		rcu_read_lock();
@@ -364,8 +378,10 @@ void task_fork_bore(struct task_struct *p,
 			inherit_from_ancestor_hub(parent, clone_flags, now):
 			inherit_from_parent(parent, clone_flags, now);
 		read_unlock(&tasklist_lock);
-	} else
+	} else {
 		inherited_penalty = 0;
+		se->bore.prev_penalty = 0;	/* type 0: not the parent's either */
+	}
 
 	if (se->bore.prev_penalty < inherited_penalty)
 		se->bore.prev_penalty = inherited_penalty;
@@ -375,6 +391,12 @@ void task_fork_bore(struct task_struct *p,
 	se->bore.futex_waiting = false;
 	/* p is not on a runqueue yet: no rq lock needed to set its weight */
 	update_penalty(p);
+}
+
+/* switched_to_fair(): rq lock held, task attached (see fair.c) */
+void bore_sync_weight(struct task_struct *p)
+{
+	reweight_task_by_prio(p, effective_prio_bore(p), true);
 }
 
 void reset_task_bore(struct task_struct *p)
@@ -465,25 +487,46 @@ static void readjust_all_task_weights(void) {
 	struct task_struct *g, *task;
 	struct rq *rq;
 	struct rq_flags rf;
+	bool on = static_branch_likely(&sched_bore_key);
 
 	read_lock(&tasklist_lock);
 	for_each_process_thread(g, task) {
 		if (!task_is_bore_eligible(task)) continue;
 		rq = task_rq_lock(task, &rf);
 		if (task_is_bore_eligible(task)) {
+			struct sched_entity *se = &task->se;
+
 			update_rq_clock(rq);
-			reweight_task_by_prio(task, effective_prio_bore(task));
+			/* off: forget the penalties, so turning BORE on again
+			 * starts clean instead of from stale scores */
+			if (!on) {
+				se->bore.prev_penalty = 0;
+				se->bore.curr_penalty = 0;
+				se->bore.penalty = 0;
+				se->burst_time = 0;
+				se->credit_sleep = 0;
+			}
+			/* a TASK_NEW child is not attached to a cfs_rq yet */
+			reweight_task_by_prio(task, effective_prio_bore(task),
+					      READ_ONCE(task->__state) != TASK_NEW);
 		}
 		task_rq_unlock(rq, task, &rf);
 	}
 	read_unlock(&tasklist_lock);
 }
 
+/* concurrent writers would leave sched_bore and its static key apart */
+static DEFINE_MUTEX(sched_bore_mutex);
+
 int sched_bore_update_handler(struct ctl_table *table,
 		int write, void __user *buffer, size_t *lenp, loff_t *ppos) {
-	int ret = proc_dou8vec_minmax(table, write, buffer, lenp, ppos);
+	int ret;
+
+	if (write)
+		mutex_lock(&sched_bore_mutex);
+	ret = proc_dou8vec_minmax(table, write, buffer, lenp, ppos);
 	if (ret || !write)
-		return ret;
+		goto out;
 
 	if (sched_bore)
 		static_branch_enable(&sched_bore_key);
@@ -491,8 +534,11 @@ int sched_bore_update_handler(struct ctl_table *table,
 		static_branch_disable(&sched_bore_key);
 
 	readjust_all_task_weights();
-
-	return 0;
+	ret = 0;
+out:
+	if (write)
+		mutex_unlock(&sched_bore_mutex);
+	return ret;
 }
 
 int sched_burst_inherit_type_update_handler(struct ctl_table *table,

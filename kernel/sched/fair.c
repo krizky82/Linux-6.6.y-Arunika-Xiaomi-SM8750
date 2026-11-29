@@ -3847,11 +3847,18 @@ void reweight_entity(struct cfs_rq *cfs_rq, struct sched_entity *se,
 			    unsigned long weight)
 {
 	bool curr = cfs_rq->curr == se;
+	bool protect = false;
 	s64 rel_deadline = 0;
 
 	if (se->on_rq) {
 		/* commit outstanding execution time */
 		update_curr(cfs_rq);
+		/*
+		 * Slice protection is kept as se->vlag == se->deadline, which
+		 * update_entity_lag() below overwrites; BORE re-weights the
+		 * running task on every penalty step and cancelled it each time.
+		 */
+		protect = curr && protect_slice(se);
 		update_entity_lag(cfs_rq, se);
 		/*
 		 * Upstream 6d71a9c61604 carries the deadline relative to vruntime
@@ -3894,9 +3901,22 @@ void reweight_entity(struct cfs_rq *cfs_rq, struct sched_entity *se,
 		 * against itself.
 		 */
 		cfs_rq->nr_running--;
+		/*
+		 * The running entity is not in the tree but avg_vruntime() and
+		 * place_entity_lag() add cfs_rq->curr while it is on_rq: when
+		 * @se is curr it would count itself (new weight, old vruntime)
+		 * in the average it is placed against, and its weight twice in
+		 * the lag scaling. Hide it for the placement.
+		 */
+		if (curr)
+			se->on_rq = 0;
 		se->vruntime = avg_vruntime(cfs_rq) - place_entity_lag(cfs_rq, se);
+		if (curr)
+			se->on_rq = 1;
 		cfs_rq->nr_running++;
 		se->deadline = se->vruntime + rel_deadline;
+		if (protect)
+			set_protect_slice(se);
 
 		update_load_add(&cfs_rq->load, se->load.weight);
 		if (!curr)
@@ -5349,10 +5369,11 @@ place_entity(struct cfs_rq *cfs_rq, struct sched_entity *se, int flags)
 	se->vruntime = vruntime - lag;
 
 #ifdef CONFIG_SCHED_BORE
-	if (static_branch_likely(&sched_bore_key) && se->bore.rel_deadline) {
+	/* consumed whether or not BORE is on, see dequeue_entity() */
+	if (se->bore.rel_deadline) {
 		se->deadline += se->vruntime;
 		se->bore.rel_deadline = 0;
-		return;
+		goto out;	/* still run the vendor hook below */
 	}
 	/* BORE 7.0: a task woken from a futex wait is due at once */
 	if (static_branch_likely(&sched_bore_key) && entity_is_task(se) &&
@@ -5386,9 +5407,15 @@ vslice_found:
 	    entity_is_task(se) && (flags & ENQUEUE_WAKEUP)) {
 		u64 credit = bore_credit_ns(task_of(se));
 
-		if (credit && se->deadline > credit)
-			se->deadline -= credit;
+		/* BORE 7.0.1: the deadline is virtual time, scale the credit */
+		if (credit) {
+			u64 vcredit = calc_delta_fair(credit, se);
+
+			if (se->deadline > vcredit)
+				se->deadline -= vcredit;
+		}
 	}
+out:
 #endif // CONFIG_SCHED_BORE
 	trace_android_rvh_place_entity(cfs_rq, se, flags, &vruntime);
 }
@@ -5519,8 +5546,14 @@ dequeue_entity(struct cfs_rq *cfs_rq, struct sched_entity *se, int flags)
 	if (!sleep) {
 		se->deadline -= se->vruntime;
 #ifdef CONFIG_SCHED_BORE
-		if (static_branch_likely(&sched_bore_key))
-			se->bore.rel_deadline = 1;
+		/*
+		 * The deadline is made relative on every non-sleep dequeue, so
+		 * mark it whether or not BORE is on (as upstream's
+		 * PLACE_REL_DEADLINE does). Only marking it while BORE was on
+		 * left the flag set across sched_bore 1 -> 0 -> 1, and the next
+		 * placement then added vruntime to an absolute deadline.
+		 */
+		se->bore.rel_deadline = 1;
 #endif
 	}
 
@@ -13144,6 +13177,15 @@ static void switched_from_fair(struct rq *rq, struct task_struct *p)
 static void switched_to_fair(struct rq *rq, struct task_struct *p)
 {
 	attach_task_cfs_rq(p);
+#ifdef CONFIG_SCHED_BORE
+	/*
+	 * switched_from_fair() reset the BORE penalty, but a PI deboost
+	 * (rt_mutex_setprio()) returns here without set_load_weight(): the
+	 * weight would stay at the old penalized value until the penalty
+	 * next changed level. Match it to the current effective priority.
+	 */
+	bore_sync_weight(p);
+#endif
 
 	if (task_on_rq_queued(p)) {
 		/*

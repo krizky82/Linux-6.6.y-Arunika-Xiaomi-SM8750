@@ -49,6 +49,7 @@ extern void task_fork_bore(struct task_struct *p, struct task_struct *parent,
 			   u64 clone_flags, u64 now);
 extern void sched_init_bore(void);
 extern void reset_task_bore(struct task_struct *p);
+extern void bore_sync_weight(struct task_struct *p);
 
 /* code002 BORE-kABI: per-task struct bore_caches, see p->se.bore_caches */
 extern int  sched_bore_alloc_cache(struct task_struct *p);
