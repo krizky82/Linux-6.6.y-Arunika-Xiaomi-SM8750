@@ -56,7 +56,7 @@ struct zram_group {
 	struct ilist_node *obj_list;
 	struct ilist_node *grp_obj_list;
 	struct ilist_table *obj_tab;
-	/* StrelitziaApus: memcg id per slot (0 = untracked) */
+	/* Arunika: memcg id per slot (0 = untracked) */
 	unsigned short *memcg_ids;
 
 #ifdef CONFIG_XRING_ZRAM_MEMCG_WRITEBACK

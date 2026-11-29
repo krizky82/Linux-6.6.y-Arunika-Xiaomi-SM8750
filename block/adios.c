@@ -32,7 +32,7 @@
 
 #define ADIOS_VERSION "3.3.0+fg5"
 
-/* Android / HyperOS I/O levels (StrelitziaApus, "+fg"):
+/* Android / HyperOS I/O levels (Arunika, "+fg"):
  *
  * Plain ADIOS ignores I/O priority: every synchronous request gets
  * deadline = start time (FIFO), so the app on screen waits behind a

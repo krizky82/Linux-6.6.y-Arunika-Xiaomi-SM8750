@@ -316,7 +316,7 @@ void zgroup_track_obj(struct zram *zram, u32 index, struct mem_cgroup *memcg)
 }
 
 /*
- * StrelitziaApus: track by memcg id, for callers that only kept the id
+ * Arunika: track by memcg id, for callers that only kept the id
  * (zram recompression replaces the object in place). Must be called with
  * the slot lock held.
  */
@@ -638,7 +638,7 @@ int zgroup_alloc(struct zram *zram, size_t nr_objs)
 
 	zgroup_add(zgroup);
 	/*
-	 * StrelitziaApus: zgroup_enable may be set on a live device, so
+	 * Arunika: zgroup_enable may be set on a live device, so
 	 * publish only the fully built group; I/O paths read the pointer
 	 * locklessly and reach everything else through it.
 	 */

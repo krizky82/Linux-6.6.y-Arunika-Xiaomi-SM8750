@@ -136,7 +136,7 @@ bool xswapd_stop_wb(void);
 
 #ifdef CONFIG_XRING_ZRAM_MEMCG_WRITEBACK
 /*
- * StrelitziaApus: zgroup writeback failure counters, shown in
+ * Arunika: zgroup writeback failure counters, shown in
  * memory.xswapd.data (that file is not in the released X-Ring source; its
  * format follows the stock module).
  */

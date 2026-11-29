@@ -508,7 +508,7 @@ static bool zgroup_test_obj_wb(struct zram *zram, u32 idx, u16 gid)
 	if (zram_test_flag(zram, idx, ZRAM_GROUP_WB))
 		return false;
 
-	/* StrelitziaApus: queued for zram writeback/recompression */
+	/* Arunika: queued for zram writeback/recompression */
 	if (zram_test_flag(zram, idx, ZRAM_PP_SLOT))
 		return false;
 

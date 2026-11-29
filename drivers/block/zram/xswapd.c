@@ -1422,7 +1422,7 @@ static u64 xswapd_umrenable_read(struct cgroup_subsys_state *css,
 
 #ifdef CONFIG_XRING_ZRAM_MEMCG_WRITEBACK
 /*
- * StrelitziaApus: memory.xswapd.data, as in the stock piano module. The
+ * Arunika: memory.xswapd.data, as in the stock piano module. The
  * file is missing from the released X-Ring source; the fields follow the
  * stock output. The three *_cnt counters count zgroup writeback page
  * allocation failures and failed bdev writes/reads. The fault_bio*_max
