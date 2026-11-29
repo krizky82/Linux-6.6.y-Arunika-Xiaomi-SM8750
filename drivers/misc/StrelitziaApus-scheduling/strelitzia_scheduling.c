@@ -39,6 +39,8 @@
  *   场景: idle / touch / boost，省略=全部
  *   掩码: 0x0f 或 0-3
  *   comm 写 "." 表示该 uid 的兜底
+ *   class fg <掩码>（可选，mod2）：只接管所在 cpuset 含其中某个核的线程
+ *   （内建表 fg = 0xc0：只有前台 cpuset 含 CPU6-7，后台应用不被接管）
  *
  * ── 用户态开关（sysfs，root 可写）──
  *   /sys/module/strelitzia_scheduling/parameters/enabled   1 开 / 0 关（还原全部）
@@ -166,13 +168,26 @@ struct sa_pending {
  * 任何东西会去写 scene，它一直是 idle。只想在触摸/加速时生效，就给规则
  * 加上 "touch,boost" 并由用户态切换 scene。（v6 的注释说默认 idle 不动，
  * 与规则表不符。）
+ *
+ * mod2：big 改为全部 8 核（原来 0xc0 = 只有 CPU6-7）。SM8750 的 8 个核都是
+ * Oryon 大核，0-5 本身就有 3.53 GHz；只钉 6-7 时，前台的十几个渲染线程挤在
+ * 两个核上，而 HyperOS 的功耗策略还会把 6-7 限到比 0-5 更低的频率（实测
+ * 1.69 vs 2.0 GHz）。同一次开机交替 A/B（YouTube/文件管理滚动、有无 8 线程
+ * 负载）：8 核的 p90 帧时间相同或好 1-3 ms，卡顿帧相同，没有更差的情况。
+ * 加速靠 uclamp_min：WALT 仍会在 6-7 更快时把线程放过去，只是不再限死。
+ *
+ * fg 类（mod2）：只接管所在 cpuset 含有 fg 里某个核的线程。以前"规则掩码
+ * ∩ cpuset 为空就不接管"顺带把后台（background = 0-3）排除在外；big 改成
+ * 全部核以后交集不再为空，后台应用的渲染线程也会被拉满 uclamp。Android 只有
+ * 前台的 cpuset（top-app、foreground）含 CPU6-7，所以 fg = 0xc0。
  */
 static const char sa_default_rules[] =
-	"class big   0xc0\n"
+	"class fg    0xc0\n"
+	"class big   0xff\n"
 	"class mid   0x3f\n"
 	"class all   0xff\n"
 	"\n"
-	"# ── 渲染路径：常驻大核 + uclamp 拉满 ──\n"
+	"# ── 渲染路径：uclamp 拉满（big = 全部核，见上） ──\n"
 	"* RenderThread     big prefix u=1024\n"
 	"* hwui             big prefix u=1024\n"
 	"* GLThread         big prefix u=1024\n"
@@ -455,6 +470,26 @@ static inline bool sa_is_rt(struct task_struct *p)
 	return p->policy == SCHED_FIFO || p->policy == SCHED_RR;
 }
 
+/*
+ * mod2：前台资格。规则表定义了 "fg" 类时，线程所在 cpuset（@allowed）必须含有
+ * fg 中的某个核才接管；没定义 fg 就不限制（旧规则表的行为不变）。
+ */
+static bool sa_fg_ok(const struct cpumask *allowed)
+{
+	bool ok = true;
+	unsigned int i;
+
+	spin_lock(&sa_lock);
+	for (i = 0; i < sa_tab.nr_classes; i++) {
+		if (!strcmp(sa_tab.classes[i].name, "fg")) {
+			ok = cpumask_intersects(allowed, sa_tab.classes[i].mask);
+			break;
+		}
+	}
+	spin_unlock(&sa_lock);
+	return ok;
+}
+
 /* ---------------------------------------------------------- 接管登记 */
 
 /*
@@ -609,7 +644,8 @@ static void sa_pin(struct task_struct *p, const struct cpumask *mask,
 		orig = sa_cur_umin(p);
 
 	cpuset_cpus_allowed(p, target);
-	if (!cpumask_and(target, target, mask)) {
+	/* mod2：不在前台 cpuset（见 fg 类）或交集为空：不接管，已接管的还原 */
+	if (!sa_fg_ok(target) || !cpumask_and(target, target, mask)) {
 		if (old)
 			sa_drop_mark(p, old);
 		else if (inherited)
