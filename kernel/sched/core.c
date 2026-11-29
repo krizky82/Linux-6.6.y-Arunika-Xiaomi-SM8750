@@ -7397,6 +7397,7 @@ void set_user_nice(struct task_struct *p, long nice)
 {
 	bool queued, running, allowed = false;
 	int old_prio;
+	struct balance_callback *head;
 	struct rq_flags rf;
 	struct rq *rq;
 
@@ -7448,7 +7449,17 @@ void set_user_nice(struct task_struct *p, long nice)
 	p->sched_class->prio_changed(rq, p, old_prio);
 
 out_unlock:
+	/*
+	 * Arunika: a SCHED_NORMAL task PI-boosted into the deadline class goes
+	 * past the policy check above, and prio_changed_dl() queues a pull;
+	 * run the callbacks like __sched_setscheduler() instead of leaving
+	 * them for the next rq_pin_lock().
+	 */
+	preempt_disable();
+	head = splice_balance_callbacks(rq);
 	task_rq_unlock(rq, p, &rf);
+	balance_callbacks(rq, head);
+	preempt_enable();
 }
 EXPORT_SYMBOL(set_user_nice);
 
@@ -9699,8 +9710,32 @@ void idle_task_exit(void)
 	/* finish_cpu(), as ran on the BP, will clean up the active_mm state */
 }
 
+/*
+ * Arunika: pick_next_task_{rt,dl}() queue a push callback whenever the rq has
+ * pushable tasks. Upstream only picked like this on a dying CPU, where
+ * balance_push_callback is installed and queue_balance_callback() refuses
+ * new entries; vendor modules (sched_walt CPU pause) call this on an online
+ * CPU and then __migrate_task(), whose rq_unlock() leaves the callback
+ * behind for the next rq_pin_lock() to trip over (seen on piano). The CPU is
+ * being emptied, so a push from it is moot: drop what this pick queued and
+ * keep whatever was queued before.
+ */
+static void drop_new_balance_callbacks(struct rq *rq,
+				       struct balance_callback *keep)
+{
+	struct balance_callback *cb = rq->balance_callback, *next;
+
+	while (cb && cb != keep) {
+		next = cb->next;
+		cb->next = NULL;	/* lets it be queued again */
+		cb = next;
+	}
+	rq->balance_callback = keep;
+}
+
 struct task_struct *pick_migrate_task(struct rq *rq)
 {
+	struct balance_callback *keep = rq->balance_callback;
 	const struct sched_class *class;
 	struct task_struct *next;
 
@@ -9708,6 +9743,8 @@ struct task_struct *pick_migrate_task(struct rq *rq)
 		next = class->pick_next_task(rq);
 		if (next) {
 			next->sched_class->put_prev_task(rq, next);
+			if (rq->balance_callback != keep)
+				drop_new_balance_callbacks(rq, keep);
 			return next;
 		}
 	}
