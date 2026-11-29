@@ -437,7 +437,7 @@ static void zgroup_copy_obj(struct zgroup_io *zio, unsigned long iofs,
 	}
 }
 
-static void zgroup_ext_to_obj(struct zgroup_io *zio, u32 idx, bool free)
+static void zgroup_ext_to_obj(struct zgroup_io *zio, u32 idx)
 {
 	size_t sz;
 	unsigned long handle = -ENOMEM;
@@ -445,7 +445,6 @@ static void zgroup_ext_to_obj(struct zgroup_io *zio, u32 idx, bool free)
 	char *obj;
 	struct zram_group *zgroup = zio->zgroup;
 	struct zram *zram = zgroup->zram;
-	int pg_idx;
 repeat:
 	zram_slot_lock(zram, idx);
 
@@ -482,11 +481,14 @@ repeat:
 	zgroup_copy_obj(zio, ofs, obj, sz, true);
 	zs_unmap_object(zram->mem_pool, handle);
 
-	/* try to free the last page */
-	pg_idx = ofs / PAGE_SIZE - 1;
-	if (free && pg_idx >= 0 && zio->pages[pg_idx])
-		zgroup_free_page_array(zio->pool, &zio->pages[pg_idx], 1);
-
+	/*
+	 * Arunika: zio->pages are not freed here one by one. Several tasks can
+	 * swap in the same zio at once (a faulting reader woken by
+	 * zgroup_complete_req() races the post-read work, and readers of a
+	 * write zio race the error unwind), and an object can straddle into
+	 * the previous page, so an eager free was a use-after-free/double
+	 * free. The pages go back to the pool when the zio is released.
+	 */
 	zram_set_handle(zram, idx, handle);
 	zram_clear_flag(zram, idx, ZRAM_GROUP_WB);
 
@@ -500,7 +502,13 @@ repeat:
 
 static bool zgroup_test_obj_wb(struct zram *zram, u32 idx, u16 gid)
 {
-	DBG_BUGON(zram_test_flag(zram, idx, ZRAM_SAME));
+	/*
+	 * Arunika: shrink_idxs() runs without the slot lock, so the slot may
+	 * have been freed and rewritten as a same-filled page since; its
+	 * "handle" is then the fill pattern, not a zsmalloc handle.
+	 */
+	if (zram_test_flag(zram, idx, ZRAM_SAME))
+		return false;
 
 	if (zram_test_flag(zram, idx, ZRAM_GROUP_FAULT))
 		return false;
@@ -610,7 +618,7 @@ static void zgroup_swapin_obj(struct zgroup_io *zio, u32 idx)
 	u32 hidx;
 	struct zram_group *zgroup = zio->zgroup;
 
-	zgroup_ext_to_obj(zio, idx, false);
+	zgroup_ext_to_obj(zio, idx);
 
 	hidx = zio->eid + zgroup->nr_objs + zgroup->nr_grps;
 	/* avoid race */
@@ -634,7 +642,7 @@ repeat:
 		goto out;
 
 	for (i = 0; i < cnt; i++)
-		zgroup_ext_to_obj(zio, idxs[i], true);
+		zgroup_ext_to_obj(zio, idxs[i]);
 	if (!last)
 		goto repeat;
 out:
@@ -970,7 +978,7 @@ static void zgroup_end_req(struct bio *bio)
 	struct zgroup_req *req = bio->bi_private;
 	struct zgroup_io *zio = req->zio;
 
-	req->status = bio->bi_status;
+	req->status = blk_status_to_errno(bio->bi_status);
 	if (req->status)
 		atomic_long_inc(op_is_write(zio->op) ?
 				&zgroup_xswapd_writefail_count :
@@ -1018,24 +1026,42 @@ static sector_t zgroup_map_sector(struct zgroup_table *t, sector_t sector)
 	return ti->pofs + (sector - ti->lofs);
 }
 
+static inline void zgroup_count_fail(struct zgroup_io *zio)
+{
+	atomic_long_inc(op_is_write(zio->op) ?
+			&zgroup_xswapd_writefail_count :
+			&zgroup_xswapd_readfail_count);
+}
+
+/* undo a zio that will never reach zgroup_end_req() */
+static void zgroup_abort_io(struct zgroup_io *zio, int status)
+{
+	zio->status = status;
+	if (op_is_write(zio->op))
+		zgroup_swapin_objs(zio);
+	else
+		ilist_clear_priv(zio->eid, zio->zgroup->ext_tab);
+
+	zgroup_complete_io(zio);
+	zgroup_put_io(zio);
+}
+
 static void zgroup_free_req_io(struct zgroup_req *req, int status)
 {
 	struct zgroup_io *zio, *next;
 
 	if (status && req->zio)
-		atomic_long_inc(op_is_write(req->zio->op) ?
-				&zgroup_xswapd_writefail_count :
-				&zgroup_xswapd_readfail_count);
-	zio_for_each_safe(zio, next, req) {
-		zio->status = status;
-		if (op_is_write(zio->op))
-			zgroup_swapin_objs(zio);
-
-		zgroup_complete_io(zio);
-		zgroup_put_io(zio);
-	}
+		zgroup_count_fail(req->zio);
+	zio_for_each_safe(zio, next, req)
+		zgroup_abort_io(zio, status);
 }
 
+/*
+ * Arunika: an async request is unwound here on failure (its zios are
+ * aborted, the req itself is freed by zgroup_finish_plug()). A sync request
+ * is not: the caller still holds the zio and decides what to undo, which
+ * used to be done twice (use-after-free and a double put).
+ */
 static int zgroup_submit_req(struct zgroup_req *req, bool sync)
 {
 	struct zgroup_io *zio = req->zio;
@@ -1083,7 +1109,7 @@ static int zgroup_submit_req(struct zgroup_req *req, bool sync)
 		DBG_BUGON(!zgroup_io_step_chg(req->zio,
 					      ZIO_INFLIGHT, ZIO_COMPLETE));
 		if (ret)
-			goto out_free;
+			zgroup_count_fail(req->zio);
 	} else {
 		bio->bi_private = req;
 		bio->bi_end_io = zgroup_end_req;
@@ -1094,7 +1120,10 @@ static int zgroup_submit_req(struct zgroup_req *req, bool sync)
 out:
 	bio_put(bio);
 out_free:
-	zgroup_free_req_io(req, ret);
+	if (sync)
+		zgroup_count_fail(req->zio);
+	else
+		zgroup_free_req_io(req, ret);
 	return ret;
 }
 
@@ -1105,10 +1134,8 @@ int zgroup_start_plug(struct zgroup_plug *plug, struct zgroup_io *zio)
 	DBG_BUGON(plug->req);
 
 	req = kzalloc(sizeof(struct zgroup_req), GFP_NOIO);
-	if (!req) {
-		zgroup_put_pool(plug->pool);
-		return -ENOMEM;
-	}
+	if (!req)
+		return -ENOMEM;	/* the caller still owns plug->pool */
 
 	if (zio) {
 		req->zio = zio;
@@ -1127,7 +1154,9 @@ int zgroup_finish_plug(struct zgroup_plug *plug)
 {
 	int ret = 0;
 
-	DBG_BUGON(!plug->req);
+	/* Arunika: zgroup_submit_zio() can leave no req after an error */
+	if (!plug->req)
+		return 0;
 
 	if (!plug->req->zio) {
 		zgroup_free_req(plug->req);
@@ -1202,16 +1231,21 @@ static int zgroup_submit_zio(struct zgroup_plug *plug, struct zgroup_io *zio)
 	zgroup_get_pool(plug->pool);
 	zio->pool = plug->pool;
 
-	if (zgroup_try_merge(plug->req, zio))
+	if (plug->req && zgroup_try_merge(plug->req, zio))
 		return 0;
 
-	ret = zgroup_finish_plug(plug);
-	if (ret)
-		return ret;
+	/*
+	 * Arunika: a failure of the previous batch has already unwound its
+	 * zios, so it is not ours to return. Returning early used to leak this
+	 * zio INFLIGHT (and, for a write, its objects already moved out of
+	 * zsmalloc) and leave plug->req NULL for the next call.
+	 */
+	zgroup_finish_plug(plug);
 
 	ret = zgroup_start_plug(plug, zio);
 	if (ret) {
-		zgroup_put_io(zio);
+		zgroup_count_fail(zio);
+		zgroup_abort_io(zio, ret);
 		return ret;
 	}
 
@@ -1238,11 +1272,11 @@ static int zgroup_submit_zio_async(struct zgroup_io *zio,
 		.zio = zio,
 	};
 
+	int ret;
+
+	/* Arunika: the caller keeps its reference and drops it either way */
 	if (!zgroup_io_step_chg(zio, ZIO_STARTED, ZIO_INFLIGHT)) {
 		wait_for_completion(&zio->wait);
-		if (zio->status) {
-			zgroup_put_io(zio);
-		}
 		return zio->status;
 	}
 	/* mark inflight ext */
@@ -1258,7 +1292,14 @@ static int zgroup_submit_zio_async(struct zgroup_io *zio,
 	req.status = zgroup_submit_req(&req, true);
 #endif
 
-	return req.status ?: zgroup_decrypt_pages(zio);
+	ret = req.status ?: zgroup_decrypt_pages(zio);
+	if (ret) {
+		/* waiters return this; the ext may be read again later */
+		zio->status = ret;
+		ilist_clear_priv(zio->eid, zgroup->ext_tab);
+	}
+
+	return ret;
 }
 
 /* Must be called with ZRAM_LOCK held */
@@ -1312,10 +1353,8 @@ repeat:
 	}
 
 	ret = zgroup_submit_zio_async(zio, zgroup);
-	if (ret)
-		goto out_lock;
-
-	zgroup_swapin_objs(zio);
+	if (!ret)
+		zgroup_swapin_objs(zio);
 out:
 	zgroup_complete_io(zio);
 	zgroup_put_io(zio);
@@ -1324,6 +1363,9 @@ out_lock:
 	zram_clear_flag(zram, index, ZRAM_GROUP_FAULT);
 	wake_up(&zgroup_fault_wq);
 
+	/* a positive value would read as success to zram_read_page() */
+	if (ret > 0)
+		ret = -EIO;
 	if (ret)
 		pr_err("failed to read obj %u from ext %u group %u ret %d",
 		       index, eid, gid, ret);
@@ -1425,44 +1467,46 @@ long zgroup_write_ext_sync(struct zgroup_plug *plug)
 	zio = zgroup_get_io(plug, eid);
 	if (IS_ERR(zio)) {
 		ret = PTR_ERR(zio);
-		goto get_out;
+		zgroup_free_ext(zgroup->bdev, eid);
+		goto out;
 	}
 	DBG_BUGON(!op_is_write(zio->op));
 
 	if (!zgroup_io_step_chg(zio, ZIO_STARTED, ZIO_INFLIGHT)) {
-		DBG_BUGON(op_is_write(zio->op));
+		/* a fresh write zio is always STARTED; keep the ext alone */
+		zgroup_put_io(zio);
 		ret = -EEXIST;
-		goto swap_out;
+		goto out;
 	}
 
 	sz = zgroup_swapout_objs(zio);
-	if (!sz)
-		goto swap_out;
+	if (!sz) {
+		zgroup_put_io(zio);
+		zgroup_free_ext(zgroup->bdev, eid);
+		return 0;
+	}
 
 	req.zio = zio;
-	zio->status = zgroup_submit_req(&req, true);
-	if (zio->status){
+	ret = zgroup_submit_req(&req, true);
+	if (ret) {
+		/*
+		 * Arunika: move the objects back. That empties the ext, so
+		 * zgroup_free_empty_ext() marks it free_ext and the release
+		 * below frees the bit; freeing it here too was a double free.
+		 */
+		zio->status = ret;
 		zgroup_swapin_objs(zio);
-		ret = zio->status;
 	}
 
 	zgroup_put_crypt_pages(zio);
-swap_out:
+	zgroup_complete_io(zio);
 	zgroup_put_io(zio);
-get_out:
-	if (ret) {
-		if(ret != -EEXIST)
-			zgroup_free_ext(zgroup->bdev, eid);
+	if (!ret)
+		return sz;
 out:
-		pr_err("failed to write sync ext from group %u ret %ld",
-		       plug->gid, ret);
-		return ret;
-	}
-
-	if (!sz)
-		zgroup_free_ext(zgroup->bdev, eid);
-
-	return sz;
+	pr_err("failed to write sync ext from group %u ret %ld",
+	       plug->gid, ret);
+	return ret;
 }
 
 
@@ -2153,14 +2197,16 @@ int zgroup_wb_init(void)
 
 	init_waitqueue_head(&zgroup_fault_wq);
 
+	/* Arunika: both run on the swap-in and reclaim paths */
 	zgroup_read_wq = alloc_workqueue("zgroup_read",
-					 WQ_HIGHPRI | WQ_UNBOUND, 0);
+					 WQ_HIGHPRI | WQ_UNBOUND |
+					 WQ_MEM_RECLAIM, 0);
 	if (!zgroup_read_wq) {
 		ret = -ENOMEM;
 		goto out;
 	}
 
-	zgroup_write_wq = alloc_workqueue("zgroup_write", 0, 0);
+	zgroup_write_wq = alloc_workqueue("zgroup_write", WQ_MEM_RECLAIM, 0);
 	if (!zgroup_write_wq) {
 		ret = -ENOMEM;
 		goto out;

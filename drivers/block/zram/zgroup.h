@@ -212,9 +212,10 @@ extern wait_queue_head_t zgroup_fault_wq;
 #define zio_for_each(pos, req) \
 	for (pos = (req)->zio; pos; pos = pos->next)
 
+/* Arunika: don't read ->next through the NULL that ends the list */
 #define zio_for_each_safe(pos, n, req) \
-	for (pos = (req)->zio, n = pos->next; \
-	     pos; pos = n, n = pos->next)
+	for (pos = (req)->zio, n = pos ? pos->next : NULL; \
+	     pos; pos = n, n = pos ? pos->next : NULL)
 
 void zgroup_stats_wb_size_dec(struct zram_group *zgroup,
 			      unsigned short gid, size_t size);

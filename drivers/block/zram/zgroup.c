@@ -211,7 +211,12 @@ static unsigned long __zgroup_memcg_rb(struct zram_group *zgroup, u16 gid,
 			break;
 
 		ret = zgroup_read_ext(&plug, eid);
-		if (ret < 0)
+		/*
+		 * Arunika: 0 means the picked ext is still being written (or
+		 * already inflight); it stays first in the list, so going on
+		 * would spin on it until that write completes.
+		 */
+		if (ret <= 0)
 			break;
 		sz_rb += ret;
 	}
@@ -461,7 +466,7 @@ static int zgroup_wb_meta_alloc(struct zram_group *zgroup)
 	}
 
 	zgroup->ext_list = vzalloc(sizeof(struct ilist_node) * nr_exts);
-	if (!zgroup->obj_list) {
+	if (!zgroup->ext_list) {
 		ret = -ENOMEM;
 		goto err;
 	}
