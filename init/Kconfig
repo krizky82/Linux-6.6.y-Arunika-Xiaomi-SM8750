@@ -115,6 +115,10 @@ config CC_HAS_COUNTED_BY
 	# https://github.com/llvm/llvm-project/pull/110497
 	# https://github.com/llvm/llvm-project/pull/112636
 	depends on !(CC_IS_CLANG && CLANG_VERSION < 190103)
+	# Arunika: stock GKI is built with clang 18, which never enables this.
+	# With UBSAN_TRAP and FORTIFY, a wrong annotation becomes a panic, so
+	# keep newer clang builds as checked as the KMI-tested one.
+	depends on !CC_IS_CLANG
 
 config PAHOLE_VERSION
 	int
