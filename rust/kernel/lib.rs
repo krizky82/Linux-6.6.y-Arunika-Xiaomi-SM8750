@@ -13,12 +13,18 @@
 
 #![no_std]
 #![feature(allocator_api)]
+// `arbitrary_self_types` replaces the removed `receiver_trait` (upstream 6.12):
+// `Arc` and `ArcBorrow` implement `Deref`, which makes them receivers.
+#![feature(arbitrary_self_types)]
 #![feature(coerce_unsized)]
 #![feature(dispatch_from_dyn)]
+// Stable since 1.82.0; still needed for the 1.78.0 minimum.
+#![allow(stable_features)]
 #![feature(new_uninit)]
-#![feature(alloc_error_handler)]
-#![feature(receiver_trait)]
 #![feature(unsize)]
+// `#[rustc_std_internal_symbol]` for the allocator symbols `alloc` expects.
+#![allow(internal_features)]
+#![feature(rustc_attrs)]
 
 // Ensure conditional compilation based on the kernel configuration works;
 // otherwise we may silently break things like initcall handling.
@@ -31,6 +37,15 @@ extern crate self as kernel;
 #[cfg(not(test))]
 #[cfg(not(testlib))]
 mod allocator;
+// The allocator symbols `alloc` links against must be reachable from the
+// crate's public API, or rustc does not emit them.
+#[cfg(not(test))]
+#[cfg(not(testlib))]
+#[doc(hidden)]
+pub use allocator::{
+    __rust_alloc_error_handler, __rust_alloc_error_handler_should_panic,
+    __rust_no_alloc_shim_is_unstable, __rust_no_alloc_shim_is_unstable_v2,
+};
 mod build_assert;
 pub mod error;
 pub mod init;

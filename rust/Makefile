@@ -60,6 +60,10 @@ endif
 core-cfgs = \
     --cfg no_fp_fmt_parse
 
+# `rustc` recognizes `--edition=2024` and `core` and `alloc` in rust-src use
+# that edition since Rust 1.87.0 (from upstream 6.12).
+core-edition := $(if $(call rustc-min-version,108700),2024,2021)
+
 # StrelitziaApus: build `alloc` from the toolchain's rust-src instead of the
 # vendored subset, so a newer rustc can be used. The `no_*` cfgs only make
 # sense for the in-tree copy.
@@ -68,7 +72,7 @@ alloc-cfgs =
 quiet_cmd_rustdoc = RUSTDOC $(if $(rustdoc_host),H, ) $<
       cmd_rustdoc = \
 	OBJTREE=$(abspath $(objtree)) \
-	$(RUSTDOC) $(if $(rustdoc_host),$(rust_common_flags),$(rust_flags)) \
+	$(RUSTDOC) $(filter-out $(skip_flags),$(if $(rustdoc_host),$(rust_common_flags),$(rust_flags))) \
 		$(rustc_target_flags) -L$(objtree)/$(obj) \
 		--output $(rustdoc_output) \
 		--crate-name $(subst rustdoc-,,$@) \
@@ -102,7 +106,8 @@ rustdoc-macros: private rustc_target_flags = --crate-type proc-macro \
 rustdoc-macros: $(src)/macros/lib.rs FORCE
 	$(call if_changed,rustdoc)
 
-rustdoc-core: private rustc_target_flags = $(core-cfgs)
+rustdoc-core: private skip_flags = --edition=2021 -Dunreachable_pub
+rustdoc-core: private rustc_target_flags = --edition=$(core-edition) $(core-cfgs)
 rustdoc-core: $(RUST_LIB_SRC)/core/src/lib.rs FORCE
 	$(call if_changed,rustdoc)
 
@@ -113,9 +118,10 @@ rustdoc-compiler_builtins: $(src)/compiler_builtins.rs rustdoc-core FORCE
 # `no_global_oom_handling` functions refer to non-`no_global_oom_handling`
 # functions. Ideally `rustdoc` would have a way to distinguish broken links
 # due to things that are "configured out" vs. entirely non-existing ones.
-rustdoc-alloc: private rustc_target_flags = $(alloc-cfgs) \
+rustdoc-alloc: private skip_flags = --edition=2021 -Dunreachable_pub
+rustdoc-alloc: private rustc_target_flags = --edition=$(core-edition) $(alloc-cfgs) \
     -Arustdoc::broken_intra_doc_links
-rustdoc-alloc: $(src)/alloc/lib.rs rustdoc-core rustdoc-compiler_builtins FORCE
+rustdoc-alloc: $(RUST_LIB_SRC)/alloc/src/lib.rs rustdoc-core rustdoc-compiler_builtins FORCE
 	$(call if_changed,rustdoc)
 
 rustdoc-kernel: private rustc_target_flags = --extern alloc \
@@ -365,7 +371,9 @@ quiet_cmd_exports = EXPORTS $@
 # v0 mangled names are longer than that for most `kernel` crate items. Rename
 # every export that does not fit to a short alias, in this object and in the
 # objects of the modules that reference it (see scripts/Makefile.build), so
-# that both sides agree on a name that fits.
+# that both sides agree on a name that fits. Symbols the compiler names in the
+# `__rustc` namespace (allocator shims since Rust 1.9x) keep their names:
+# `alloc.o`, built into vmlinux, references them as they are.
 rust_short_alias_limit := 56
 
 quiet_cmd_exports_kernel = EXPORTS $@
@@ -373,7 +381,7 @@ quiet_cmd_exports_kernel = EXPORTS $@
 	$(NM) -p --defined-only $(obj)/kernel.o \
 		| awk '/ (T|R|D|B) / {print $$3}' > $(obj)/.kernel-syms; \
 	awk -v lim=$(rust_short_alias_limit) \
-		'length($$0) >= lim { printf "%s krs_%d\n", $$0, n++ }' \
+		'length($$0) >= lim && $$0 !~ /___rustc/ { printf "%s krs_%d\n", $$0, n++ }' \
 		$(obj)/.kernel-syms > $(obj)/rust-sym-short.map.new; \
 	if [ -s $(obj)/rust-sym-short.map.new ] || [ ! -f $(obj)/rust-sym-short.map ]; then \
 		mv -f $(obj)/rust-sym-short.map.new $(obj)/rust-sym-short.map; \
@@ -382,7 +390,7 @@ quiet_cmd_exports_kernel = EXPORTS $@
 		$(obj)/rust-sym-short.map); \
 	if [ -n "$$args" ]; then $(OBJCOPY) $$args $(obj)/kernel.o; fi; \
 	awk -v lim=$(rust_short_alias_limit) \
-		'{ if (length($$1) >= lim) \
+		'{ if (length($$1) >= lim && $$1 !~ /___rustc/) \
 			printf "EXPORT_SYMBOL_RUST_GPL(krs_%d);\n", n++; \
 		 else printf "EXPORT_SYMBOL_RUST_GPL(%s);\n", $$1 }' \
 		$(obj)/.kernel-syms > $@
@@ -416,7 +424,7 @@ quiet_cmd_rustc_library = $(if $(skip_clippy),RUSTC,$(RUSTC_OR_CLIPPY_QUIET)) L 
       cmd_rustc_library = \
 	OBJTREE=$(abspath $(objtree)) \
 	$(if $(skip_clippy),$(RUSTC),$(RUSTC_OR_CLIPPY)) \
-		$(filter-out $(skip_flags),$(rust_flags) $(rustc_target_flags)) \
+		$(filter-out $(skip_flags),$(rust_flags)) $(rustc_target_flags) \
 		--emit=dep-info=$(depfile) --emit=obj=$@ \
 		--emit=metadata=$(dir $@)$(patsubst %.o,lib%.rmeta,$(notdir $@)) \
 		--crate-type rlib -L$(objtree)/$(obj) \
@@ -444,9 +452,9 @@ ifneq ($(or $(CONFIG_ARM64),$(and $(CONFIG_RISCV),$(CONFIG_64BIT))),)
 endif
 
 $(obj)/core.o: private skip_clippy = 1
-$(obj)/core.o: private skip_flags = -Dunreachable_pub
+$(obj)/core.o: private skip_flags = --edition=2021 -Dunreachable_pub
 $(obj)/core.o: private rustc_objcopy = $(foreach sym,$(redirect-intrinsics),--redefine-sym $(sym)=__rust$(sym))
-$(obj)/core.o: private rustc_target_flags = $(core-cfgs)
+$(obj)/core.o: private rustc_target_flags = --edition=$(core-edition) $(core-cfgs)
 $(obj)/core.o: $(RUST_LIB_SRC)/core/src/lib.rs FORCE
 ifneq ($(or $(CONFIG_X86_64),$(CONFIG_X86_32)),)
 $(obj)/core.o: scripts/target.json
@@ -458,8 +466,8 @@ $(obj)/compiler_builtins.o: $(src)/compiler_builtins.rs $(obj)/core.o FORCE
 	$(call if_changed_dep,rustc_library)
 
 $(obj)/alloc.o: private skip_clippy = 1
-$(obj)/alloc.o: private skip_flags = -Dunreachable_pub
-$(obj)/alloc.o: private rustc_target_flags = $(alloc-cfgs)
+$(obj)/alloc.o: private skip_flags = --edition=2021 -Dunreachable_pub
+$(obj)/alloc.o: private rustc_target_flags = --edition=$(core-edition) $(alloc-cfgs)
 $(obj)/alloc.o: $(RUST_LIB_SRC)/alloc/src/lib.rs $(obj)/compiler_builtins.o FORCE
 	$(call if_changed_dep,rustc_library)
 

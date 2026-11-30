@@ -475,6 +475,8 @@ KBUILD_USERLDFLAGS := $(USERLDFLAGS)
 # host programs.
 export rust_common_flags := --edition=2021 \
 			    -Zbinary_dep_depinfo=y \
+			    -Astable_features \
+			    -Aunused_features \
 			    -Dunsafe_op_in_unsafe_fn -Drust_2018_idioms \
 			    -Dunreachable_pub -Dnon_ascii_idents \
 			    -Wmissing_docs \
@@ -1010,6 +1012,8 @@ ifdef CONFIG_RUST
 # way bootlooped on the device, so the C side stays byte-identical to GKI and
 # Rust only gets what clang itself uses.
 KBUILD_RUSTFLAGS += -Zsanitizer=kcfi
+# LLVM merges functions with different KCFI types (upstream 6.12).
+KBUILD_RUSTFLAGS += -Zmerge-functions=disabled
 endif
 endif
 

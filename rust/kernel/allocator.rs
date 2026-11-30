@@ -83,20 +83,32 @@ unsafe impl GlobalAlloc for KernelAllocator {
 #[global_allocator]
 static ALLOCATOR: KernelAllocator = KernelAllocator;
 
-// See <https://github.com/rust-lang/rust/pull/86844>.
-#[no_mangle]
-static __rust_no_alloc_shim_is_unstable: u8 = 0;
+// The symbols below are normally provided by `std`. `#[rustc_std_internal_symbol]`
+// gives them exactly the name `alloc` expects from this compiler: the plain name
+// up to Rust 1.8x, a mangled `__rustc` name in newer releases.
 
-// StrelitziaApus: `alloc` compiled from the toolchain's rust-src has the global
-// OOM handling enabled, so it references these two symbols. Kernel code only
-// uses the fallible allocation APIs, so reaching them is a bug, not an OOM
-// path. `#[alloc_error_handler]` alone does not emit them here, hence the
-// explicit definitions.
-#[no_mangle]
-static __rust_alloc_error_handler_should_panic: u8 = 0;
+// See <https://github.com/rust-lang/rust/pull/86844>. Read by `alloc` up to
+// Rust 1.8x; newer releases call the `_v2` function instead.
+/// Marker read by `alloc` up to Rust 1.8x.
+#[rustc_std_internal_symbol]
+#[allow(non_upper_case_globals)]
+pub static __rust_no_alloc_shim_is_unstable: u8 = 0;
 
-#[no_mangle]
-unsafe extern "C" fn __rust_alloc_error_handler(size: usize, align: usize) -> ! {
-    crate::pr_err!("allocation failure (size {}, align {})\n", size, align);
-    panic!("allocation failure")
+/// Marker called by `alloc` since Rust 1.9x.
+#[rustc_std_internal_symbol]
+pub fn __rust_no_alloc_shim_is_unstable_v2() {}
+
+// `alloc` compiled from the toolchain's rust-src has the global OOM handling
+// enabled, so it references these. Kernel code only uses the fallible
+// allocation APIs, so reaching them is a bug, not an OOM path.
+/// Read by `std`'s default OOM handler (0: abort). Unused here, since the
+/// kernel provides `__rust_alloc_error_handler` itself.
+#[rustc_std_internal_symbol]
+#[allow(non_upper_case_globals)]
+pub static __rust_alloc_error_handler_should_panic: u8 = 0;
+
+/// Called by `alloc` when an infallible allocation fails.
+#[rustc_std_internal_symbol]
+pub fn __rust_alloc_error_handler(size: usize, align: usize) -> ! {
+    panic!("allocation failure (size {}, align {})", size, align)
 }
