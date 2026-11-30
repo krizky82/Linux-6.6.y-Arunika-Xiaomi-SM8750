@@ -2,7 +2,10 @@
 CONFIG_ZRAM=m
 CONFIG_ZSMALLOC=m
 CONFIG_CC_OPTIMIZE_FOR_PERFORMANCE=y
-# CONFIG_SCHED_BORE is not set
+CONFIG_SCHED_BORE=y
+# BBR as the default TCP congestion control (BORE is on by default in bore.c)
+CONFIG_TCP_CONG_BBR=y
+CONFIG_DEFAULT_BBR=y
 
 # ===== 第一批（已验证）=====
 CONFIG_CFS_BANDWIDTH=y

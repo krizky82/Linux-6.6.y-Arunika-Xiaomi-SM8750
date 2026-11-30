@@ -27,8 +27,9 @@
  * init_task uses a static one.
  *
  * Other differences from upstream 7.0.0, kept from the 5.9.6 port:
- *   - sched_bore defaults to 0 (enable with kernel.sched_bore=1), and the
- *     update_curr/dequeue hooks are skipped while it is 0;
+ *   - sched_bore can be switched off at runtime (kernel.sched_bore=0), and
+ *     the update_curr/dequeue hooks are skipped while it is 0; Arunika
+ *     enables it by default;
  *   - parent/ancestor inheritance walks ->children under tasklist_lock
  *     rather than RCU (6.6 does not add/remove ->sibling with RCU list ops);
  *   - the toggle re-weights every thread, each under its own rq lock.
@@ -36,7 +37,7 @@
 static struct bore_caches init_task_bore_caches;
 
 DEFINE_STATIC_KEY_FALSE(sched_bore_key);
-u8   __read_mostly sched_bore                   = 0;
+u8   __read_mostly sched_bore                   = 1;
 u8   __read_mostly sched_burst_inherit_type     = 2;
 u8   __read_mostly sched_burst_protect_slice_lv = 1;
 u8   __read_mostly sched_burst_smoothness       = 1;
