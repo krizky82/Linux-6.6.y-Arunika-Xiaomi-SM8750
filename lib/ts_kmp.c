@@ -66,7 +66,8 @@ static unsigned int kmp_find(struct ts_config *conf, struct ts_state *state)
 					  kmp->prefix_tbl, text, text_len,
 					  icase, &q);
 		if (unlikely(end != UINT_MAX)) {
-			state->offset = consumed + end;
+			/* end is the index of the last matched byte */
+			state->offset = consumed + end + 1;
 			return state->offset - kmp->pattern_len;
 		}
 

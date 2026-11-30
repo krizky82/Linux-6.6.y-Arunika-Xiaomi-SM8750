@@ -106,7 +106,9 @@ unsafe fn utf32_to_utf8_raw(u: u32, s: *mut u8, maxout: c_int) -> c_int {
     let mut nc: c_int = 0;
     let mut room = maxout;
     for t in UTF8_TABLE.iter() {
-        if room == 0 {
+        // <= 0, not == 0: a negative maxout must not count down past zero
+        // and write (the C has `&& maxout`, which never stops on -1).
+        if room <= 0 {
             break;
         }
         nc = nc.wrapping_add(1);
@@ -221,8 +223,8 @@ pub unsafe extern "C" fn rust_utf8s_to_utf16s(
                 // SAFETY: two units left (maxout >= 2).
                 unsafe {
                     pwcs.add(out)
-                        .write(to_utf16_unit(SURROGATE_PAIR | ((u >> 10) & SURROGATE_BITS), endian));
-                    pwcs.add(out.wrapping_add(1)).write(to_utf16_unit(
+                        .write_unaligned(to_utf16_unit(SURROGATE_PAIR | ((u >> 10) & SURROGATE_BITS), endian));
+                    pwcs.add(out.wrapping_add(1)).write_unaligned(to_utf16_unit(
                         SURROGATE_PAIR | SURROGATE_LOW | (u & SURROGATE_BITS),
                         endian,
                     ));
@@ -231,13 +233,13 @@ pub unsafe extern "C" fn rust_utf8s_to_utf16s(
                 maxout = maxout.wrapping_sub(2);
             } else {
                 // SAFETY: maxout > 0.
-                unsafe { pwcs.add(out).write(to_utf16_unit(u, endian)) };
+                unsafe { pwcs.add(out).write_unaligned(to_utf16_unit(u, endian)) };
                 out = out.wrapping_add(1);
                 maxout = maxout.wrapping_sub(1);
             }
         } else {
             // SAFETY: maxout > 0.
-            unsafe { pwcs.add(out).write(to_utf16_unit(u64::from(b), endian)) };
+            unsafe { pwcs.add(out).write_unaligned(to_utf16_unit(u64::from(b), endian)) };
             s = unsafe { s.add(1) };
             out = out.wrapping_add(1);
             inlen = inlen.wrapping_sub(1);
@@ -267,7 +269,7 @@ pub unsafe extern "C" fn rust_utf16s_to_utf8s(
 
     while inlen > 0 && maxout > 0 {
         // SAFETY: inlen > 0, so unit `inp` is inside the input.
-        let mut u = from_utf16_unit(unsafe { pwcs.add(inp).read() }, endian);
+        let mut u = from_utf16_unit(unsafe { pwcs.add(inp).read_unaligned() }, endian);
         if u == 0 {
             break;
         }
@@ -283,7 +285,7 @@ pub unsafe extern "C" fn rust_utf16s_to_utf8s(
                     break;
                 }
                 // SAFETY: inlen > 0.
-                let v = from_utf16_unit(unsafe { pwcs.add(inp).read() }, endian);
+                let v = from_utf16_unit(unsafe { pwcs.add(inp).read_unaligned() }, endian);
                 if (v & SURROGATE_MASK) != SURROGATE_PAIR || v & SURROGATE_LOW == 0 {
                     // Ignore character and move on.
                     continue;

@@ -28,9 +28,13 @@ pub unsafe extern "C" fn rust_usb_find_next_descriptor(
     dt2: c_int,
     num_skipped: *mut c_int,
 ) -> c_int {
-    let len = if size > 0 { size as usize } else { 0 };
-    // SAFETY: the caller guarantees `size` readable bytes.
-    let buf = unsafe { core::slice::from_raw_parts(buffer, len) };
+    let len = if size > 0 && !buffer.is_null() { size as usize } else { 0 };
+    let buf: &[u8] = if len == 0 {
+        &[]
+    } else {
+        // SAFETY: the caller guarantees `size` readable bytes.
+        unsafe { core::slice::from_raw_parts(buffer, len) }
+    };
 
     // `pos` can pass `len` (a descriptor longer than what is left), exactly
     // like the C pointer; nothing is read past `len`.

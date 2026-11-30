@@ -128,7 +128,10 @@ pub extern "C" fn rust_rock_check_ce(
         return RustRockCeError::OutOfBlock;
     }
 
-    let extent = (cont_extent as u32) as u64;
+    // Exactly as the C compares (and as sb_bread() then gets it): the int
+    // is sign-extended to sector_t, so an on-disk extent with bit 31 set is
+    // huge and rejected here instead of being read later.
+    let extent = cont_extent as i64 as u64;
     if extent != 0 && (extent < session_start || extent >= session_end) {
         return RustRockCeError::PastVolume;
     }

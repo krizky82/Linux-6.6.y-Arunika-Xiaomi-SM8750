@@ -22,6 +22,34 @@ const ASIZE: usize = 256;
 /// `UINT_MAX`: no match in this block.
 const NO_MATCH: u32 = u32::MAX;
 
+/// A slice from a C pointer and length; null or zero length gives an empty
+/// slice (core::slice::from_raw_parts needs a non-null pointer even for 0).
+///
+/// # Safety
+/// Unless null or `len` is 0, `p` must point to `len` readable elements.
+unsafe fn c_slice<'a, T>(p: *const T, len: usize) -> &'a [T] {
+    if p.is_null() || len == 0 {
+        &[]
+    } else {
+        // SAFETY: as documented above.
+        unsafe { core::slice::from_raw_parts(p, len) }
+    }
+}
+
+/// As c_slice(), writable.
+///
+/// # Safety
+/// Unless null or `len` is 0, `p` must point to `len` writable elements
+/// not aliased elsewhere for the slice's lifetime.
+unsafe fn c_slice_mut<'a, T>(p: *mut T, len: usize) -> &'a mut [T] {
+    if p.is_null() || len == 0 {
+        &mut []
+    } else {
+        // SAFETY: as documented above.
+        unsafe { core::slice::from_raw_parts_mut(p, len) }
+    }
+}
+
 /// isupper() from lib/ctype.c: `_U`.
 #[inline]
 fn is_upper(c: u8) -> bool {
@@ -102,11 +130,11 @@ pub unsafe extern "C" fn rust_bm_prefix_tbl(
         return;
     }
     // SAFETY: as documented above.
-    let pattern = unsafe { core::slice::from_raw_parts(pattern, patlen as usize) };
+    let pattern = unsafe { c_slice(pattern, patlen as usize) };
     // SAFETY: as documented above.
-    let bad = unsafe { core::slice::from_raw_parts_mut(bad_shift, ASIZE) };
+    let bad = unsafe { c_slice_mut(bad_shift, ASIZE) };
     // SAFETY: as documented above.
-    let good = unsafe { core::slice::from_raw_parts_mut(good_shift, patlen as usize) };
+    let good = unsafe { c_slice_mut(good_shift, patlen as usize) };
 
     for b in bad.iter_mut() {
         *b = patlen;
@@ -169,13 +197,13 @@ pub unsafe extern "C" fn rust_bm_find_block(
         return NO_MATCH;
     }
     // SAFETY: as documented above.
-    let pattern = unsafe { core::slice::from_raw_parts(pattern, patlen as usize) };
+    let pattern = unsafe { c_slice(pattern, patlen as usize) };
     // SAFETY: as documented above.
-    let bad = unsafe { core::slice::from_raw_parts(bad_shift, ASIZE) };
+    let bad = unsafe { c_slice(bad_shift, ASIZE) };
     // SAFETY: as documented above.
-    let good = unsafe { core::slice::from_raw_parts(good_shift, patlen as usize) };
+    let good = unsafe { c_slice(good_shift, patlen as usize) };
     // SAFETY: as documented above.
-    let text = unsafe { core::slice::from_raw_parts(text, text_len as usize) };
+    let text = unsafe { c_slice(text, text_len as usize) };
 
     let plast = (patlen as i64).wrapping_sub(1);
     // C: int shift, compared with the unsigned text_len.
@@ -223,9 +251,9 @@ pub unsafe extern "C" fn rust_kmp_prefix_tbl(
     flags: i32,
 ) {
     // SAFETY: as documented above.
-    let pattern = unsafe { core::slice::from_raw_parts(pattern, len as usize) };
+    let pattern = unsafe { c_slice(pattern, len as usize) };
     // SAFETY: as documented above.
-    let tbl = unsafe { core::slice::from_raw_parts_mut(prefix_tbl, len as usize) };
+    let tbl = unsafe { c_slice_mut(prefix_tbl, len as usize) };
     let icase = flags & TS_IGNORECASE != 0;
     let c = |i: u32| {
         let v = pattern.get(i as usize).copied().unwrap_or(0);
@@ -252,7 +280,7 @@ pub unsafe extern "C" fn rust_kmp_prefix_tbl(
     }
 }
 
-/// One block of kmp_find(): `i + 1` for a match ending at `text[i]`, or
+/// One block of kmp_find(): `i` for a match ending at `text[i]`, or
 /// `UINT_MAX`; `*q` carries the match state between blocks.
 ///
 /// # Safety
@@ -270,11 +298,11 @@ pub unsafe extern "C" fn rust_kmp_find_block(
     q: *mut u32,
 ) -> u32 {
     // SAFETY: as documented above.
-    let pattern = unsafe { core::slice::from_raw_parts(pattern, pattern_len as usize) };
+    let pattern = unsafe { c_slice(pattern, pattern_len as usize) };
     // SAFETY: as documented above.
-    let tbl = unsafe { core::slice::from_raw_parts(prefix_tbl, pattern_len as usize) };
+    let tbl = unsafe { c_slice(prefix_tbl, pattern_len as usize) };
     // SAFETY: as documented above.
-    let text = unsafe { core::slice::from_raw_parts(text, text_len as usize) };
+    let text = unsafe { c_slice(text, text_len as usize) };
     // SAFETY: as documented above.
     let q = unsafe { &mut *q };
 
@@ -288,7 +316,10 @@ pub unsafe extern "C" fn rust_kmp_find_block(
             *q = (*q).wrapping_add(1);
         }
         if *q == pattern_len {
-            return (i as u32).wrapping_add(1);
+            // the 0-based index of the last matched byte: always below
+            // text_len <= UINT_MAX, so it cannot collide with NO_MATCH
+            // (i + 1 did, for a match ending at offset UINT_MAX - 1)
+            return i as u32;
         }
     }
     NO_MATCH
