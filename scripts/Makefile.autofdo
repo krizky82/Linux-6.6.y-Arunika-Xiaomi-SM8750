@@ -2,7 +2,11 @@
 
 # Enable available and selected Clang AutoFDO features.
 
-CFLAGS_AUTOFDO_CLANG := -fdebug-info-for-profiling -mllvm -enable-fs-discriminator=true -mllvm -improved-fs-discriminator=true
+# The flow-sensitive discriminator flags; an object can opt out of them with
+# AUTOFDO_FS_DISCRIMINATORS_obj.o := n (see scripts/Makefile.lib).
+AUTOFDO_FS_CFLAGS := -mllvm -enable-fs-discriminator=true -mllvm -improved-fs-discriminator=true
+
+CFLAGS_AUTOFDO_CLANG := -fdebug-info-for-profiling $(AUTOFDO_FS_CFLAGS)
 
 ifndef CONFIG_DEBUG_INFO
   CFLAGS_AUTOFDO_CLANG += -gmlt
@@ -24,4 +28,4 @@ ifdef CONFIG_LTO_CLANG_THIN
   KBUILD_LDFLAGS += --mllvm=-enable-fs-discriminator=true --mllvm=-improved-fs-discriminator=true -plugin-opt=thinlto
 endif
 
-export CFLAGS_AUTOFDO_CLANG
+export CFLAGS_AUTOFDO_CLANG AUTOFDO_FS_CFLAGS

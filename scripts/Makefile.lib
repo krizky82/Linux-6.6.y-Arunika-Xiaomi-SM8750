@@ -204,10 +204,16 @@ endif
 # Enable AutoFDO build flags except some files or directories we don't want to
 # enable (depends on variables AUTOFDO_PROFILE_obj.o and AUTOFDO_PROFILE).
 #
+#
+# AUTOFDO_FS_DISCRIMINATORS_obj.o := n keeps the profile but drops the
+# flow-sensitive discriminator flags for that object.
+#
 ifeq ($(CONFIG_AUTOFDO_CLANG),y)
 _c_flags += $(if $(patsubst n%,, \
 	$(AUTOFDO_PROFILE_$(target-stem).o)$(AUTOFDO_PROFILE)y), \
-	$(CFLAGS_AUTOFDO_CLANG))
+	$(if $(filter n%,$(AUTOFDO_FS_DISCRIMINATORS_$(target-stem).o)), \
+		$(filter-out $(AUTOFDO_FS_CFLAGS),$(CFLAGS_AUTOFDO_CLANG)), \
+		$(CFLAGS_AUTOFDO_CLANG)))
 endif
 
 # $(srctree)/$(src) for including checkin headers from generated source files
