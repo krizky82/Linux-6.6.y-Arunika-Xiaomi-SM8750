@@ -115,6 +115,10 @@ endif
 # symbol CRCs or CFI type hashes, so prebuilt vendor modules still load.
 # A no-op on compilers without oryon-1 (clang < 19).
 KBUILD_CFLAGS	+= $(call cc-option,-mtune=oryon-1)
+# The same for Rust code, when rustc's LLVM knows the CPU (LLVM 19+).
+ifeq ($(call test-ge, $(CONFIG_RUSTC_LLVM_VERSION), 190000),y)
+KBUILD_RUSTFLAGS += -Ztune-cpu=oryon-1
+endif
 
 ifeq ($(CONFIG_SHADOW_CALL_STACK), y)
 KBUILD_CFLAGS	+= -ffixed-x18
