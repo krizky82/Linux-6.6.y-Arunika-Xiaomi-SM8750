@@ -21,7 +21,14 @@
 #include <openssl/bio.h>
 #include <openssl/pem.h>
 #include <openssl/err.h>
-#include <openssl/engine.h>
+#if OPENSSL_VERSION_MAJOR >= 3
+# define USE_PKCS11_PROVIDER
+# include <openssl/provider.h>
+# include <openssl/store.h>
+#elif !defined(OPENSSL_NO_ENGINE) && !defined(OPENSSL_NO_DEPRECATED_3_0)
+# define USE_PKCS11_ENGINE_API
+# include <openssl/engine.h>
+#endif
 
 /*
  * OpenSSL 3.0 deprecates the OpenSSL's ENGINE API.
@@ -56,7 +63,7 @@ static void display_openssl_errors(int l)
 	}
 }
 
-#ifndef OPENSSL_IS_BORINGSSL
+#if !defined(OPENSSL_IS_BORINGSSL) && defined(USE_PKCS11_ENGINE_API)
 static void drain_openssl_errors(void)
 {
 	const char *file;
@@ -131,7 +138,33 @@ int main(int argc, char **argv)
 #ifdef OPENSSL_IS_BORINGSSL
 		ERR(1, "BoringSSL does not support extracting from PKCS#11");
 		exit(1);
-#else
+#elif defined(USE_PKCS11_PROVIDER)
+		/* OpenSSL 3+ (4.0 removed ENGINE): the pkcs11 provider via OSSL_STORE */
+		OSSL_STORE_CTX *store;
+		X509 *cert = NULL;
+
+		ERR(!OSSL_PROVIDER_try_load(NULL, "pkcs11", true),
+		    "OSSL_PROVIDER_try_load(pkcs11)");
+		ERR(!OSSL_PROVIDER_try_load(NULL, "default", true),
+		    "OSSL_PROVIDER_try_load(default)");
+		store = OSSL_STORE_open(cert_src, NULL, NULL, NULL, NULL);
+		ERR(!store, "OSSL_STORE_open");
+		ERR(!OSSL_STORE_expect(store, OSSL_STORE_INFO_CERT),
+		    "OSSL_STORE_expect");
+		while (!cert && !OSSL_STORE_eof(store)) {
+			OSSL_STORE_INFO *info = OSSL_STORE_load(store);
+
+			/* NULL is an error or the end; keep the error for ERR() */
+			if (!info)
+				break;
+			if (OSSL_STORE_INFO_get_type(info) == OSSL_STORE_INFO_CERT)
+				cert = OSSL_STORE_INFO_get1_CERT(info);
+			OSSL_STORE_INFO_free(info);
+		}
+		OSSL_STORE_close(store);
+		ERR(!cert, "Get X.509 from PKCS#11");
+		write_cert(cert);
+#elif defined(USE_PKCS11_ENGINE_API)
 		ENGINE *e;
 		struct {
 			const char *cert_id;
@@ -156,6 +189,8 @@ int main(int argc, char **argv)
 		ENGINE_ctrl_cmd(e, "LOAD_CERT_CTRL", 0, &parms, NULL, 1);
 		ERR(!parms.cert, "Get X.509 from PKCS#11");
 		write_cert(parms.cert);
+#else
+		ERR(1, "No PKCS#11 support in this OpenSSL");
 #endif
 	} else {
 		BIO *b;
