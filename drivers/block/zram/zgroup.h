@@ -235,6 +235,7 @@ int zgroup_finish_plug(struct zgroup_plug *plug);
 unsigned long zgroup_memcg_wb(struct mem_cgroup *memcg, unsigned long sz_to_wb,
 			      unsigned long *io_wb, bool sync);
 unsigned long zgroup_memcg_rb(struct mem_cgroup *memcg, unsigned long sz_to_rb);
+long zgroup_memcg_recompress(struct mem_cgroup *memcg, u32 threshold);
 #endif
 
 void zgroup_stats_obj_size_inc(struct zram_group *zgroup,

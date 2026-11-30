@@ -42,6 +42,9 @@
 #include "zram_ioctl.h"
 #ifdef CONFIG_XRING_ZRAM_MEMCG
 #include "internal.h"
+#if defined(CONFIG_XRING_ZRAM_MEMCG) && defined(CONFIG_XRING_ZRAM_MEMCG_WRITEBACK)
+#include "zgroup.h"	/* zram_recompress_gid() walks a zgroup */
+#endif
 #endif
 
 #ifdef CONFIG_XRING_ZRAM_MEMCG
@@ -2040,12 +2043,13 @@ static int recompress_slot(struct zram *zram, u32 index, struct page *page,
 {
 	struct zcomp_strm *zstrm = NULL;
 	unsigned long handle_old;
-	unsigned long handle_new;
+	unsigned long handle_new = 0;
 	unsigned int comp_len_old;
 	unsigned int comp_len_new;
 	unsigned int class_index_old;
 	unsigned int class_index_new;
 	u32 num_recomps = 0;
+	bool pp_set = false, held = false;
 	void *src, *dst;
 	int ret;
 
@@ -2083,6 +2087,22 @@ static int recompress_slot(struct zram *zram, u32 index, struct page *page,
 		return 0;
 
 	/*
+	 * Arunika: compress without the slot lock. The object is in @page now;
+	 * holding the lock through the (much slower) secondary compression made
+	 * zram_slot_free_notify()'s trylock fail for pages being swapped in at
+	 * the same time, and every such miss leaves a freed slot allocated
+	 * until it is rewritten. ZRAM_PP_SLOT marks the slot meanwhile: a free
+	 * or rewrite clears it (zram_free_page()), and zgroup writeback skips
+	 * marked slots, so the object is replaced below only if it is still the
+	 * one that was read.
+	 */
+	if (!zram_test_flag(zram, index, ZRAM_PP_SLOT)) {
+		zram_set_flag(zram, index, ZRAM_PP_SLOT);
+		pp_set = true;
+	}
+	zram_slot_unlock(zram, index);
+
+	/*
 	 * Iterate the secondary comp algorithms list (in order of priority)
 	 * and try to recompress the page.
 	 */
@@ -2099,7 +2119,7 @@ static int recompress_slot(struct zram *zram, u32 index, struct page *page,
 
 		if (ret) {
 			zcomp_stream_put(zram->comps[prio]);
-			return ret;
+			goto relock;
 		}
 
 		class_index_new = zs_lookup_class_index(zram->mem_pool,
@@ -2113,8 +2133,48 @@ static int recompress_slot(struct zram *zram, u32 index, struct page *page,
 		}
 
 		/* Recompression was successful so break out */
+		held = true;
 		break;
 	}
+	ret = 0;
+
+	if (held) {
+		/*
+		 * Store the new object before relocking, and release the stream
+		 * first: the read path takes the stream under the slot lock, so
+		 * the slot lock must never be taken with a stream held (as in
+		 * zram_write_page()). No direct reclaim (slow path) for the
+		 * handle and no re-compression attempt (unlike in
+		 * zram_write_bvec()): if there is no memory, keep the old object.
+		 */
+		handle_new = zs_malloc(zram->mem_pool, comp_len_new,
+				       __GFP_KSWAPD_RECLAIM |
+				       __GFP_NOWARN |
+				       __GFP_HIGHMEM |
+				       __GFP_MOVABLE);
+		if (IS_ERR_VALUE(handle_new)) {
+			zcomp_stream_put(zram->comps[prio]);
+			ret = PTR_ERR((void *)handle_new);
+			handle_new = 0;
+			goto relock;
+		}
+		dst = zs_map_object(zram->mem_pool, handle_new, ZS_MM_WO);
+		memcpy(dst, zstrm->buffer, comp_len_new);
+		zcomp_stream_put(zram->comps[prio]);
+		zs_unmap_object(zram->mem_pool, handle_new);
+	}
+relock:
+	zram_slot_lock(zram, index);
+	if (!zram_test_flag(zram, index, ZRAM_PP_SLOT)) {
+		/* freed or rewritten while unlocked: not ours any more */
+		if (handle_new)
+			zs_free(zram->mem_pool, handle_new);
+		return 0;
+	}
+	if (pp_set)
+		zram_clear_flag(zram, index, ZRAM_PP_SLOT);
+	if (ret)
+		return ret;
 
 	/*
 	 * We did not try to recompress, e.g. when we have only one
@@ -2149,32 +2209,9 @@ static int recompress_slot(struct zram *zram, u32 index, struct page *page,
 		return 0;
 	}
 
-	/* Successful recompression but above threshold */
+	/* Successful recompression but above threshold (not stored then) */
 	if (threshold && comp_len_new >= threshold)
 		return 0;
-
-	/*
-	 * No direct reclaim (slow path) for handle allocation and no
-	 * re-compression attempt (unlike in zram_write_bvec()) since
-	 * we already have stored that object in zsmalloc. If we cannot
-	 * alloc memory for recompressed object then we bail out and
-	 * simply keep the old (existing) object in zsmalloc.
-	 */
-	handle_new = zs_malloc(zram->mem_pool, comp_len_new,
-			       __GFP_KSWAPD_RECLAIM |
-			       __GFP_NOWARN |
-			       __GFP_HIGHMEM |
-			       __GFP_MOVABLE);
-	if (IS_ERR_VALUE(handle_new)) {
-		zcomp_stream_put(zram->comps[prio]);
-		return PTR_ERR((void *)handle_new);
-	}
-
-	dst = zs_map_object(zram->mem_pool, handle_new, ZS_MM_WO);
-	memcpy(dst, zstrm->buffer, comp_len_new);
-	zcomp_stream_put(zram->comps[prio]);
-
-	zs_unmap_object(zram->mem_pool, handle_new);
 
 #ifdef CONFIG_XRING_ZRAM_MEMCG
 	{
@@ -2182,6 +2219,8 @@ static int recompress_slot(struct zram *zram, u32 index, struct page *page,
 		unsigned short gid = zram_get_memcg_id(zram, index);
 
 		zram_free_page(zram, index);
+		/* a replaced object is not a dropped one */
+		zgroup_undo_obj_drop(zram, gid, comp_len_old);
 		zram_set_handle(zram, index, handle_new);
 		zram_set_obj_size(zram, index, comp_len_new);
 		zram_set_priority(zram, index, prio);
@@ -2365,6 +2404,94 @@ release_init_lock:
 	up_read(&zram->init_lock);
 	return ret;
 }
+
+#if defined(CONFIG_XRING_ZRAM_MEMCG) && defined(CONFIG_XRING_ZRAM_MEMCG_WRITEBACK)
+/*
+ * Arunika: recompress the objects of one memcg (zgroup id @gid) with the
+ * secondary algorithms, for memory.xswapd.recompress. Objects smaller than
+ * @threshold, or whose recompressed size is not below it, are left alone.
+ * Returns how many objects this call recompressed (already recompressed
+ * ones are skipped), or -errno.
+ *
+ * Called with zgroup_rwsem held for read (zgroup_memcg_recompress()). That
+ * keeps the zgroup, the table, the pool and the compressors alive: a reset
+ * frees the slots, then waits for zgroup_rwsem in zgroup_free() before it
+ * destroys the pool, the table and the comps. init_lock is not taken, since
+ * zgroup_alloc()/zgroup_free() take zgroup_rwsem under it.
+ *
+ * The memcg's objects are found by scanning the per-slot memcg id array
+ * (2 bytes a slot, preemptible) rather than its object list, which is only
+ * walkable under a preemption-disabled bit lock and is reordered by every
+ * recompressed object; each match is re-checked under its slot lock.
+ */
+long zram_recompress_gid(struct zram_group *zgroup, unsigned short gid,
+			 u32 threshold)
+{
+	struct zram *zram = zgroup->zram;
+	u64 num_recomp_pages = ULLONG_MAX;
+	u32 prio = ZRAM_SECONDARY_COMP, prio_max, old_prio;
+	unsigned long index;
+	struct page *page;
+	long done = 0;
+	int err = 0;
+
+	if (!gid || gid >= zgroup->nr_grps)
+		return -EINVAL;
+	if (threshold >= huge_class_size)
+		return -EINVAL;
+	prio_max = min_t(u32, ZRAM_MAX_COMPS, READ_ONCE(zram->num_active_comps));
+	if (prio >= prio_max)
+		return -EINVAL;		/* no secondary algorithm */
+	if (atomic_read(&zgroup->stats[gid].obj_pages) <= 0)
+		return 0;
+
+	/* no concurrent writeback/recompress (same rule as recompress_store) */
+	if (atomic_xchg(&zram->pp_in_progress, 1))
+		return -EAGAIN;
+
+	page = alloc_page(GFP_KERNEL);
+	if (!page) {
+		err = -ENOMEM;
+		goto out;
+	}
+
+	for (index = 0; index < zgroup->nr_objs; index++) {
+		if (!(index & 4095)) {
+			cond_resched();
+			if (fatal_signal_pending(current)) {
+				err = -EINTR;
+				break;
+			}
+		}
+		if (READ_ONCE(zgroup->memcg_ids[index]) != gid)
+			continue;
+
+		zram_slot_lock(zram, index);
+		if (zram_allocated(zram, index) &&
+		    zram_get_memcg_id(zram, index) == gid &&
+		    !zram_test_flag(zram, index, ZRAM_WB) &&
+		    !zram_test_flag(zram, index, ZRAM_SAME) &&
+		    !zram_test_flag(zram, index, ZRAM_INCOMPRESSIBLE) &&
+		    !zram_test_flag(zram, index, ZRAM_PP_SLOT) &&
+		    !zram_slot_in_zgroup_wb(zram, index) &&
+		    zram_get_priority(zram, index) + 1 < prio_max) {
+			old_prio = zram_get_priority(zram, index);
+			err = recompress_slot(zram, index, page,
+					      &num_recomp_pages, threshold,
+					      prio, prio_max);
+			if (!err && zram_get_priority(zram, index) > old_prio)
+				done++;
+		}
+		zram_slot_unlock(zram, index);
+		if (err)
+			break;
+	}
+	__free_page(page);
+out:
+	atomic_set(&zram->pp_in_progress, 0);
+	return err ? err : done;
+}
+#endif
 #endif
 
 static void zram_bio_discard(struct zram *zram, struct bio *bio)

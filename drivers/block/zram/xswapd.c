@@ -1287,6 +1287,30 @@ static int xswapd_swapin_write(struct cgroup_subsys_state *css,
 	return 0;
 }
 
+/*
+ * Arunika: memory.xswapd.recompress: recompress this memcg's zram objects
+ * with the secondary algorithm (zram.recomp_algorithm, zstd by default),
+ * e.g. when Android has frozen the app. The value is a size threshold as
+ * for zram's recompress (objects smaller than it, or whose recompressed size
+ * is not below it, are left alone); 0 recompresses all.
+ */
+static int xswapd_recompress_write(struct cgroup_subsys_state *css,
+				   struct cftype *cft, u64 val)
+{
+	struct mem_cgroup *memcg = mem_cgroup_from_css(css);
+	struct memcg_ctrl *mctrl = MEMCG_OEM_DATA(memcg);
+	long ret;
+
+	if (val > U32_MAX)
+		return -EINVAL;
+	if (!mctrl)
+		return -EPERM;
+
+	ret = zgroup_memcg_recompress(memcg, (u32)val);
+	pr_debug("recompressed %ld objects\n", ret);
+	return ret < 0 ? ret : 0;
+}
+
 static ssize_t xswapd_swapout_write(struct kernfs_open_file *of, char *buf,
 				    size_t nbytes, loff_t off)
 {
@@ -1545,6 +1569,10 @@ struct cftype xswapd_files[] = {
 	{
 		.name = "xswapd.swapout",
 		.write = xswapd_swapout_write,
+	},
+	{
+		.name = "xswapd.recompress",
+		.write_u64 = xswapd_recompress_write,
 	},
 	{
 		.name = "xswapd.quota",

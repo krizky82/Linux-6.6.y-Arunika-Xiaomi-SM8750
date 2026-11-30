@@ -43,6 +43,17 @@ static void zgroup_stats_obj_fault_inc(struct zram_group *zgroup,
 	atomic64_inc(&zgroup->stats[0].obj_fault);
 }
 
+/* Arunika: recompression replaces an object; zgroup_untrack_obj() counted it dropped */
+void zgroup_undo_obj_drop(struct zram *zram, unsigned short gid, size_t size)
+{
+	struct zram_group *zgroup = READ_ONCE(zram->zgroup);
+
+	if (!zgroup || !gid)
+		return;
+	atomic64_sub(size, &zgroup->stats[gid].obj_drop);
+	atomic64_sub(size, &zgroup->stats[0].obj_drop);
+}
+
 static void zgroup_stats_obj_drop_inc(struct zram_group *zgroup,
 				      unsigned short gid, size_t size)
 {
@@ -179,6 +190,33 @@ unsigned long zgroup_memcg_wb(struct mem_cgroup *memcg, unsigned long sz_to_wb,
 	up_read(&zgroup_rwsem);
 
 	return sz_wb;
+}
+
+/*
+ * Arunika: recompress a memcg's zram objects with the secondary algorithm
+ * on every zgroup device (memory.xswapd.recompress). Returns the number of
+ * objects recompressed, or the first error when none were.
+ */
+long zgroup_memcg_recompress(struct mem_cgroup *memcg, u32 threshold)
+{
+	struct zram_group *zgroup;
+	unsigned short gid = memcg ? mem_cgroup_id(memcg) : 0;
+	long ret, done = 0, err = 0;
+
+	if (!gid)
+		return -EINVAL;
+
+	down_read(&zgroup_rwsem);
+	list_for_each_entry(zgroup, &zgroup_head, list) {
+		ret = zram_recompress_gid(zgroup, gid, threshold);
+		if (ret < 0)
+			err = err ?: ret;
+		else
+			done += ret;
+	}
+	up_read(&zgroup_rwsem);
+
+	return done ?: err;
 }
 
 static unsigned long __zgroup_memcg_rb(struct zram_group *zgroup, u16 gid,

@@ -9,12 +9,14 @@
 
 /* Avoid too many header ordering problems. */
 struct zram;
+struct zram_group;
 
 #ifdef CONFIG_XRING_ZRAM_MEMCG
 int zgroup_track_obj_fault(struct zram *zram, u32 index);
 void zgroup_track_obj(struct zram *zram, u32 index, struct mem_cgroup *memcg);
 void zgroup_track_obj_id(struct zram *zram, u32 index, unsigned short gid);
 void zgroup_untrack_obj(struct zram *zram, u32 index);
+void zgroup_undo_obj_drop(struct zram *zram, unsigned short gid, size_t size);
 int zgroup_alloc(struct zram *zram, size_t nr_objs);
 void zgroup_free(struct zram *zram);
 int mctrl_init(void);
@@ -27,6 +29,18 @@ void zgroup_reset_bdev(struct zram *zram);
 long zram_control_ioctl(struct file *file, unsigned int cmd, unsigned long arg);
 int zgroup_wb_init(void);
 void zgroup_wb_exit(void);
+#ifdef CONFIG_XRING_ZRAM_MEMCG
+#ifdef CONFIG_ZRAM_MULTI_COMP
+long zram_recompress_gid(struct zram_group *zgroup, unsigned short gid,
+			 u32 threshold);
+#else
+static inline long zram_recompress_gid(struct zram_group *zgroup,
+				       unsigned short gid, u32 threshold)
+{
+	return -EOPNOTSUPP;	/* no secondary algorithms */
+}
+#endif
+#endif
 #endif
 
 #ifdef CONFIG_XRING_SMART_CACHE
