@@ -1414,7 +1414,12 @@ static ssize_t comp_algorithm_store(struct device *dev,
 		char *algs, *alg, *save;
 		u32 prio = ZRAM_PRIMARY_COMP;
 
-		algs = kstrdup(buf, GFP_KERNEL);
+		/*
+		 * Arunika: strsep() moves algs; free what kstrdup() returned
+		 * (freeing algs leaked it after a full loop and freed a
+		 * pointer into the middle of it after an early break).
+		 */
+		save = algs = kstrdup(buf, GFP_KERNEL);
 		if (!algs)
 			return -ENOMEM;
 
@@ -1428,8 +1433,7 @@ static ssize_t comp_algorithm_store(struct device *dev,
 			if (++prio >= ZRAM_MAX_COMPS)
 				break;
 		}
-		(void)save;
-		kfree(algs);
+		kfree(save);
 	}
 #else
 	ret = __comp_algorithm_store(zram, ZRAM_PRIMARY_COMP, buf);
