@@ -217,7 +217,9 @@ lib-$(CONFIG_DECOMPRESS_ZSTD) += decompress_unzstd.o
 obj-$(CONFIG_TEXTSEARCH) += textsearch.o
 obj-$(CONFIG_TEXTSEARCH_KMP) += ts_kmp.o
 obj-$(CONFIG_TEXTSEARCH_BM) += ts_bm.o
-obj-$(and $(or $(CONFIG_TEXTSEARCH_KMP),$(CONFIG_TEXTSEARCH_BM)),$(CONFIG_RUST)) += textsearch_rust.o
+ifneq ($(filter y,$(CONFIG_TEXTSEARCH_KMP) $(CONFIG_TEXTSEARCH_BM)),)
+obj-$(CONFIG_RUST) += textsearch_rust.o
+endif
 obj-$(CONFIG_TEXTSEARCH_FSM) += ts_fsm.o
 obj-$(CONFIG_SMP) += percpu_counter.o
 obj-$(CONFIG_AUDIT_GENERIC) += audit.o
@@ -314,7 +316,9 @@ obj-$(CONFIG_INTERVAL_TREE_TEST) += interval_tree_test.o
 obj-$(CONFIG_PERCPU_TEST) += percpu_test.o
 
 obj-$(CONFIG_ASN1) += asn1_decoder.o
-obj-$(and $(CONFIG_ASN1),$(CONFIG_RUST)) += asn1_decoder_rust.o
+ifeq ($(CONFIG_ASN1),y)
+obj-$(CONFIG_RUST) += asn1_decoder_rust.o
+endif
 obj-$(CONFIG_ASN1_ENCODER) += asn1_encoder.o
 
 obj-$(CONFIG_FONT_SUPPORT) += fonts/

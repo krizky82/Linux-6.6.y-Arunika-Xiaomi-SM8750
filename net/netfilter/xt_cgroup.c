@@ -17,7 +17,7 @@
 #include <linux/netfilter/xt_cgroup.h>
 #include <net/sock.h>
 
-#ifdef CONFIG_RUST
+#if defined(CONFIG_RUST) && IS_BUILTIN(CONFIG_NETFILTER_XT_MATCH_CGROUP)
 /* The rule validation and the verdict live in xt_cgroup_rust.rs; the socket
  * and cgroup lookups stay here. */
 extern int rust_cgroup_check_v0(u32 invert, bool classid_enabled);
@@ -39,7 +39,7 @@ static int cgroup_mt_check_v0(const struct xt_mtchk_param *par)
 {
 	struct xt_cgroup_info_v0 *info = par->matchinfo;
 
-#ifdef CONFIG_RUST
+#if defined(CONFIG_RUST) && IS_BUILTIN(CONFIG_NETFILTER_XT_MATCH_CGROUP)
 	switch (rust_cgroup_check_v0(info->invert,
 				     IS_ENABLED(CONFIG_CGROUP_NET_CLASSID))) {
 	case 0:
@@ -68,7 +68,7 @@ static int cgroup_mt_check_v1(const struct xt_mtchk_param *par)
 	struct xt_cgroup_info_v1 *info = par->matchinfo;
 	struct cgroup *cgrp;
 
-#ifdef CONFIG_RUST
+#if defined(CONFIG_RUST) && IS_BUILTIN(CONFIG_NETFILTER_XT_MATCH_CGROUP)
 	{
 		int err;
 
@@ -142,7 +142,7 @@ static int cgroup_mt_check_v2(const struct xt_mtchk_param *par)
 	struct xt_cgroup_info_v2 *info = par->matchinfo;
 	struct cgroup *cgrp;
 
-#ifdef CONFIG_RUST
+#if defined(CONFIG_RUST) && IS_BUILTIN(CONFIG_NETFILTER_XT_MATCH_CGROUP)
 	{
 		int err;
 
@@ -220,7 +220,7 @@ cgroup_mt_v0(const struct sk_buff *skb, struct xt_action_param *par)
 	if (!sk || !sk_fullsock(sk) || !net_eq(xt_net(par), sock_net(sk)))
 		return false;
 
-#ifdef CONFIG_RUST
+#if defined(CONFIG_RUST) && IS_BUILTIN(CONFIG_NETFILTER_XT_MATCH_CGROUP)
 	return rust_cgroup_combine(info->id == sock_cgroup_classid(&skb->sk->sk_cgrp_data),
 				   info->invert);
 #else
@@ -239,7 +239,7 @@ static bool cgroup_mt_v1(const struct sk_buff *skb, struct xt_action_param *par)
 	if (!sk || !sk_fullsock(sk) || !net_eq(xt_net(par), sock_net(sk)))
 		return false;
 
-#ifdef CONFIG_RUST
+#if defined(CONFIG_RUST) && IS_BUILTIN(CONFIG_NETFILTER_XT_MATCH_CGROUP)
 	if (ancestor)
 		return rust_cgroup_combine(cgroup_is_descendant(sock_cgroup_ptr(skcd),
 								ancestor),
@@ -267,7 +267,7 @@ static bool cgroup_mt_v2(const struct sk_buff *skb, struct xt_action_param *par)
 	if (!sk || !sk_fullsock(sk) || !net_eq(xt_net(par), sock_net(sk)))
 		return false;
 
-#ifdef CONFIG_RUST
+#if defined(CONFIG_RUST) && IS_BUILTIN(CONFIG_NETFILTER_XT_MATCH_CGROUP)
 	if (ancestor)
 		return rust_cgroup_combine(cgroup_is_descendant(sock_cgroup_ptr(skcd),
 								ancestor),

@@ -44,10 +44,14 @@ nf_conntrack_h323-objs := nf_conntrack_h323_main.o nf_conntrack_h323_asn1.o
 
 obj-$(CONFIG_NF_CONNTRACK_AMANDA) += nf_conntrack_amanda.o
 obj-$(CONFIG_NF_CONNTRACK_FTP) += nf_conntrack_ftp.o
-obj-$(and $(CONFIG_NF_CONNTRACK_FTP),$(CONFIG_RUST)) += nf_conntrack_ftp_rust.o
+ifeq ($(CONFIG_NF_CONNTRACK_FTP),y)
+obj-$(CONFIG_RUST) += nf_conntrack_ftp_rust.o
+endif
 obj-$(CONFIG_NF_CONNTRACK_H323) += nf_conntrack_h323.o
 obj-$(CONFIG_NF_CONNTRACK_IRC) += nf_conntrack_irc.o
-obj-$(and $(CONFIG_NF_CONNTRACK_IRC),$(CONFIG_RUST)) += nf_conntrack_irc_rust.o
+ifeq ($(CONFIG_NF_CONNTRACK_IRC),y)
+obj-$(CONFIG_RUST) += nf_conntrack_irc_rust.o
+endif
 obj-$(CONFIG_NF_CONNTRACK_BROADCAST) += nf_conntrack_broadcast.o
 obj-$(CONFIG_NF_CONNTRACK_NETBIOS_NS) += nf_conntrack_netbios_ns.o
 obj-$(CONFIG_NF_CONNTRACK_SNMP) += nf_conntrack_snmp.o
@@ -185,8 +189,9 @@ obj-$(CONFIG_NETFILTER_XT_TARGET_IDLETIMER) += xt_IDLETIMER.o
 
 # matches
 obj-$(CONFIG_NETFILTER_XT_MATCH_ADDRTYPE) += xt_addrtype.o
-obj-$(and $(CONFIG_NETFILTER_XT_MATCH_ADDRTYPE),$(CONFIG_RUST)) += \
-	xt_addrtype_rust.o
+ifeq ($(CONFIG_NETFILTER_XT_MATCH_ADDRTYPE),y)
+obj-$(CONFIG_RUST) += xt_addrtype_rust.o
+endif
 obj-$(CONFIG_NETFILTER_XT_MATCH_BPF) += xt_bpf.o
 obj-$(CONFIG_NETFILTER_XT_MATCH_CLUSTER) += xt_cluster.o
 obj-$(CONFIG_NETFILTER_XT_MATCH_COMMENT) += xt_comment.o
@@ -218,8 +223,9 @@ obj-$(CONFIG_NETFILTER_XT_MATCH_NFACCT) += xt_nfacct.o
 obj-$(CONFIG_NETFILTER_XT_MATCH_OSF) += xt_osf.o
 obj-$(CONFIG_NETFILTER_XT_MATCH_OWNER) += xt_owner.o
 obj-$(CONFIG_NETFILTER_XT_MATCH_CGROUP) += xt_cgroup.o
-obj-$(and $(CONFIG_NETFILTER_XT_MATCH_CGROUP),$(CONFIG_RUST)) += \
-	xt_cgroup_rust.o
+ifeq ($(CONFIG_NETFILTER_XT_MATCH_CGROUP),y)
+obj-$(CONFIG_RUST) += xt_cgroup_rust.o
+endif
 obj-$(CONFIG_NETFILTER_XT_MATCH_PHYSDEV) += xt_physdev.o
 obj-$(CONFIG_NETFILTER_XT_MATCH_PKTTYPE) += xt_pkttype.o
 obj-$(CONFIG_NETFILTER_XT_MATCH_POLICY) += xt_policy.o

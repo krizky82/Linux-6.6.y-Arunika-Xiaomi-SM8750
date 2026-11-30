@@ -23,7 +23,7 @@
 #include <linux/netfilter/xt_addrtype.h>
 #include <linux/netfilter/x_tables.h>
 
-#ifdef CONFIG_RUST
+#if defined(CONFIG_RUST) && IS_BUILTIN(CONFIG_NETFILTER_XT_MATCH_ADDRTYPE)
 /* The decision logic lives in xt_addrtype_rust.rs; the address classification
  * and the IPv6 route lookups stay here, where the networking stack is. */
 extern bool rust_addrtype_type_hit(u32 addr_type, u16 mask);
@@ -80,7 +80,7 @@ static u32 match_lookup_rt6(struct net *net, const struct net_device *dev,
 static bool match_type6(struct net *net, const struct net_device *dev,
 				const struct in6_addr *addr, u16 mask)
 {
-#ifdef CONFIG_RUST
+#if defined(CONFIG_RUST) && IS_BUILTIN(CONFIG_NETFILTER_XT_MATCH_ADDRTYPE)
 	int addr_type = ipv6_addr_type(addr);
 	int bits = rust_addrtype_v6_bits(addr_type, mask);
 
@@ -114,11 +114,14 @@ addrtype_mt6(struct net *net, const struct net_device *dev,
 	const struct ipv6hdr *iph = ipv6_hdr(skb);
 	bool ret __maybe_unused = true;
 
-#ifdef CONFIG_RUST
+#if defined(CONFIG_RUST) && IS_BUILTIN(CONFIG_NETFILTER_XT_MATCH_ADDRTYPE)
 	{
 		bool src_hit = info->source &&
 			match_type6(net, dev, &iph->saddr, info->source);
-		bool dst_hit = info->dest &&
+		/* as the C: no destination lookup once the source fails */
+		bool src_ok = !info->source ||
+			(src_hit ^ !!(info->flags & XT_ADDRTYPE_INVERT_SOURCE));
+		bool dst_hit = src_ok && info->dest &&
 			match_type6(net, dev, &iph->daddr, info->dest);
 
 		return rust_addrtype_combine(info->source, info->dest,
@@ -141,7 +144,7 @@ addrtype_mt6(struct net *net, const struct net_device *dev,
 static inline bool match_type(struct net *net, const struct net_device *dev,
 			      __be32 addr, u_int16_t mask)
 {
-#ifdef CONFIG_RUST
+#if defined(CONFIG_RUST) && IS_BUILTIN(CONFIG_NETFILTER_XT_MATCH_ADDRTYPE)
 	return rust_addrtype_type_hit(inet_dev_addr_type(net, dev, addr), mask);
 #else
 	return !!(mask & (1 << inet_dev_addr_type(net, dev, addr)));
@@ -156,15 +159,17 @@ addrtype_mt_v0(const struct sk_buff *skb, struct xt_action_param *par)
 	const struct iphdr *iph = ip_hdr(skb);
 	bool ret __maybe_unused = true;
 
-#ifdef CONFIG_RUST
+#if defined(CONFIG_RUST) && IS_BUILTIN(CONFIG_NETFILTER_XT_MATCH_ADDRTYPE)
 	{
 		bool src_hit = info->source &&
 			match_type(net, NULL, iph->saddr, info->source);
 		bool dst_hit = info->dest &&
 			match_type(net, NULL, iph->daddr, info->dest);
 
+		/* the C (ret &= hit ^ invert) only looks at bit 0 of invert */
 		return rust_addrtype_combine(info->source, info->dest,
-					     info->invert_source, info->invert_dest,
+					     info->invert_source & 1,
+					     info->invert_dest & 1,
 					     src_hit, dst_hit);
 	}
 #else
@@ -199,11 +204,14 @@ addrtype_mt_v1(const struct sk_buff *skb, struct xt_action_param *par)
 #endif
 	iph = ip_hdr(skb);
 
-#ifdef CONFIG_RUST
+#if defined(CONFIG_RUST) && IS_BUILTIN(CONFIG_NETFILTER_XT_MATCH_ADDRTYPE)
 	{
 		bool src_hit = info->source &&
 			match_type(net, dev, iph->saddr, info->source);
-		bool dst_hit = info->dest &&
+		/* as the C: no destination lookup once the source fails */
+		bool src_ok = !info->source ||
+			(src_hit ^ !!(info->flags & XT_ADDRTYPE_INVERT_SOURCE));
+		bool dst_hit = src_ok && info->dest &&
 			match_type(net, dev, iph->daddr, info->dest);
 
 		return rust_addrtype_combine(info->source, info->dest,
@@ -227,7 +235,7 @@ static int addrtype_mt_checkentry_v1(const struct xt_mtchk_param *par)
 	const char *errmsg __maybe_unused = "both incoming and outgoing interface limitation cannot be selected";
 	struct xt_addrtype_info_v1 *info = par->matchinfo;
 
-#ifdef CONFIG_RUST
+#if defined(CONFIG_RUST) && IS_BUILTIN(CONFIG_NETFILTER_XT_MATCH_ADDRTYPE)
 	{
 		static const char *const msgs[] = {
 			NULL,

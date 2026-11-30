@@ -139,7 +139,8 @@ static int help(struct sk_buff *skb, unsigned int protoff,
 	struct nf_conntrack_expect *exp;
 	struct nf_conntrack_tuple *tuple;
 	__be32 dcc_ip;
-	u_int16_t dcc_port;
+	/* initialised: rust_irc_parse_dcc() takes &mut to it */
+	u_int16_t dcc_port = 0;
 	__be16 port;
 	int i, ret = NF_ACCEPT;
 	char *addr_beg_p, *addr_end_p;

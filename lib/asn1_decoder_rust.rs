@@ -248,10 +248,21 @@ pub unsafe extern "C" fn rust_asn1_step(
 ) -> c_int {
     // SAFETY: as documented above.
     let st = unsafe { &mut *st };
-    // SAFETY: as documented above.
-    let machine = unsafe { core::slice::from_raw_parts(machine, machlen) };
-    // SAFETY: as documented above.
-    let data = unsafe { core::slice::from_raw_parts(data, st.buflen) };
+    // A null pointer is not a valid slice even with length 0 (e.g.
+    // asn1_ber_decoder(decoder, ctx, NULL, 0) from an empty key payload):
+    // treat it as empty, which the machine then rejects with -EBADMSG.
+    let machine: &[u8] = if machine.is_null() || machlen == 0 {
+        &[]
+    } else {
+        // SAFETY: as documented above.
+        unsafe { core::slice::from_raw_parts(machine, machlen) }
+    };
+    let data: &[u8] = if data.is_null() || st.buflen == 0 {
+        &[]
+    } else {
+        // SAFETY: as documented above.
+        unsafe { core::slice::from_raw_parts(data, st.buflen) }
+    };
 
     match run(machine, data, st) {
         Some(r) => r,
