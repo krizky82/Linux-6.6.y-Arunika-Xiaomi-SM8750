@@ -261,7 +261,9 @@ rusttest-kernel: $(src)/kernel/lib.rs rusttest-prepare \
 	$(call if_changed,rustc_test_library)
 
 ifdef CONFIG_CC_IS_CLANG
-bindgen_c_flags = $(c_flags)
+# bindgen's libclang can be older than $(CC): drop CPU tuning it may not
+# know and ignore warning options it does not have yet.
+bindgen_c_flags = $(filter-out -mtune=%, $(c_flags)) -Wno-unknown-warning-option
 else
 # bindgen relies on libclang to parse C. Ideally, bindgen would support a GCC
 # plugin backend and/or the Clang driver would be perfectly compatible with GCC.
