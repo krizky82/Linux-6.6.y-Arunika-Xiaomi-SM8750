@@ -457,7 +457,7 @@ _output_error:
 	return (int) (-(((const char *)ip) - src)) - 1;
 }
 
-#if defined(CONFIG_ARM64) && defined(CONFIG_KERNEL_MODE_NEON) && IS_BUILTIN(CONFIG_LZ4_DECOMPRESS)
+#if defined(CONFIG_ARM64) && defined(CONFIG_KERNEL_MODE_NEON) && IS_BUILTIN(CONFIG_LZ4_DECOMPRESS) && !defined(STATIC)
 #include <linux/moduleparam.h>
 #include <linux/percpu.h>
 #include <linux/sysfs.h>
@@ -485,6 +485,12 @@ int _lz4_decompress_asm_noprfm(uint8_t **dst_ptr, uint8_t *dst_begin,
 			       const uint8_t *src_end);
 
 #define LZ4_ARM64_MARGIN	128
+/*
+ * The assembly adds long literal/match lengths to the pointers without a
+ * carry check; bounded sizes keep them far from wrapping (kernel callers
+ * use at most a few MiB: zram pages, erofs pclusters, initramfs chunks).
+ */
+#define LZ4_ARM64_MAX		(16 << 20)
 
 static bool lz4_accel __read_mostly = true;
 module_param_named(accel, lz4_accel, bool, 0644);
@@ -497,7 +503,7 @@ static int lz4_accel_bytes_get(char *buf, const struct kernel_param *kp)
 	int cpu;
 
 	for_each_possible_cpu(cpu)
-		sum += per_cpu(lz4_accel_bytes, cpu);
+		sum += READ_ONCE(per_cpu(lz4_accel_bytes, cpu));
 	return sysfs_emit(buf, "%lu\n", sum);
 }
 
@@ -551,11 +557,23 @@ slow:
 int LZ4_decompress_safe(const char *source, char *dest,
 	int compressedSize, int maxDecompressedSize)
 {
-#if defined(CONFIG_ARM64) && defined(CONFIG_KERNEL_MODE_NEON) && IS_BUILTIN(CONFIG_LZ4_DECOMPRESS)
+#if defined(CONFIG_ARM64) && defined(CONFIG_KERNEL_MODE_NEON) && IS_BUILTIN(CONFIG_LZ4_DECOMPRESS) && !defined(STATIC)
+	/*
+	 * Not for overlapping buffers: erofs decompresses in place with a
+	 * margin of (srcsize >> 8) + 32 bytes, which the C decoder's short
+	 * overshoot respects but the assembly's 32-byte copies (up to 63
+	 * bytes past the output position) do not, and the C retry after an
+	 * error would then work on clobbered input.
+	 */
 	if (READ_ONCE(lz4_accel) &&
 	    compressedSize > LZ4_ARM64_MARGIN &&
 	    maxDecompressedSize > LZ4_ARM64_MARGIN &&
-	    system_capabilities_finalized() && may_use_simd())
+	    compressedSize <= LZ4_ARM64_MAX &&
+	    maxDecompressedSize <= LZ4_ARM64_MAX &&
+	    (source >= dest + maxDecompressedSize ||
+	     source + compressedSize <= dest) &&
+	    system_capabilities_finalized() && system_supports_fpsimd() &&
+	    may_use_simd())
 		return LZ4_decompress_safe_arm64(source, dest, compressedSize,
 						 maxDecompressedSize);
 #endif

@@ -5,7 +5,9 @@
  *
  * From Huawei's GPL kernel release (fs/erofs/lz4armv8/lz4armv8.S, hi3660).
  * Arunika: SYM_FUNC_* instead of ENTRY/ENDPROC (arm64 uses the SYM_*
- * annotations, which also add the BTI landing pad), nothing else changed.
+ * annotations, which also add the BTI landing pad), explicit label
+ * suffixes for LLVM's assembler, and the offset 16..31 test moved before
+ * the Permtable load (it read past the table).
  * It decodes only while both pointers are below the dst_end/src_end given,
  * which the caller sets LZ4_ARM64_MARGIN bytes inside the real buffers; the
  * caller's bounds-checked C decoder finishes the block.
@@ -173,13 +175,19 @@ Cond_offset_lt_matchlength\sfx:
 	b.hs	Cond_offset_ge_matchlength\sfx
 
 Copy_offset_lt_32\sfx:
+	/*
+	 * Arunika: offsets 16..31 need no permutation; test them first so
+	 * the table load below never reads past Permtable's 16 rows.
+	 */
+	cmp     offset , #16
+	b.hs    Copy_offset_16_31\sfx
 	ldr	q1, [copy_from_ptr]
 	add	tmp, permtable_addr, offset, lsl #5
 	ldp	q2, q3, [tmp]
 	tbl	v0.16b, {v1.16b}, v2.16b
 	tbl	v1.16b, {v1.16b}, v3.16b
-	cmp     offset , #16
-	b.lo    Copy_match_perm\sfx
+	b	Copy_match_perm\sfx
+Copy_offset_16_31\sfx:
 	ldp     q0, q1, [copy_from_ptr]
 Copy_match_perm\sfx:
 	ldrb	w_tmp, [cplen_table_addr, offset]
