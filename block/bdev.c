@@ -953,11 +953,22 @@ void blkdev_put(struct block_device *bdev, void *holder)
 	 * Drop the stale claim here instead. open_mutex serializes claims
 	 * against this check.
 	 */
-	if (!holder && bdev->bd_holders &&
+	if (!holder && bdev->bd_holders > 0 && bdev->bd_holder &&
+	    bdev->bd_holder != bd_may_claim &&
 	    atomic_read(&bdev->bd_openers) == 1) {
-		holder = bdev->bd_holder;
+		void *leaked = bdev->bd_holder;
+
+		/*
+		 * Every claim the same holder leaked (it may have opened more
+		 * than once). bd_may_claim on a whole disk only marks claims
+		 * on its partitions; it is not a claim of the disk itself and
+		 * is released with them.
+		 */
 		pr_info_once("block: %pg: releasing claim leaked by holder %ps\n",
-			     bdev, holder);
+			     bdev, leaked);
+		while (bdev->bd_holders > 0 && bdev->bd_holder == leaked)
+			bd_end_claim(bdev, leaked);
+		holder = NULL;
 	}
 	if (holder)
 		bd_end_claim(bdev, holder);
