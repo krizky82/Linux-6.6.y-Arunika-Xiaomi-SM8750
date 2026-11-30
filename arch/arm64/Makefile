@@ -106,6 +106,12 @@ KBUILD_CFLAGS	+= -Wa,-march=$(asm-arch) \
 		   -DARM64_ASM_ARCH='"$(asm-arch)"'
 endif
 
+# Schedule C code for Qualcomm Oryon (SM8750). -mtune changes only the
+# compiler's cost model: not the instruction set, ABI, struct layout,
+# symbol CRCs or CFI type hashes, so prebuilt vendor modules still load.
+# A no-op on compilers without oryon-1 (clang < 19).
+KBUILD_CFLAGS	+= $(call cc-option,-mtune=oryon-1)
+
 ifeq ($(CONFIG_SHADOW_CALL_STACK), y)
 KBUILD_CFLAGS	+= -ffixed-x18
 KBUILD_RUSTFLAGS += -Zfixed-x18
