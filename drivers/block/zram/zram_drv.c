@@ -27,6 +27,9 @@
 #include <linux/backing-dev.h>
 #include <linux/string.h>
 #include <linux/vmalloc.h>
+#include <linux/delay.h>
+#include <linux/freezer.h>
+#include <linux/kthread.h>
 #include <linux/err.h>
 #include <linux/idr.h>
 #include <linux/sysfs.h>
@@ -236,7 +239,12 @@ static bool place_pp_slot(struct zram *zram, struct zram_pp_ctl *ctl,
 	struct zram_pp_slot *pps;
 	u32 bid;
 
-	pps = kmalloc(sizeof(*pps), GFP_NOIO | __GFP_NOWARN);
+	/*
+	 * Arunika: called under the slot lock, a spinlock in this tree: no
+	 * sleeping allocation (GFP_NOIO may enter direct reclaim). On failure
+	 * the scan just stops early.
+	 */
+	pps = kmalloc(sizeof(*pps), GFP_NOWAIT | __GFP_NOWARN);
 	if (!pps)
 		return false;
 
@@ -374,6 +382,23 @@ static ssize_t mem_used_max_store(struct device *dev,
  * Mark all pages which are older than or equal to cutoff as IDLE.
  * Callers should hold the zram init lock in read mode
  */
+/*
+ * Arunika: zram_recompd's idle pass works on a device with zram_index_mutex
+ * dropped, holding only its init_lock. A lock inside struct zram cannot keep
+ * that struct alive (up_read() may still touch the rwsem after a waiting
+ * zram_remove() got it and freed the device), so the pass also holds this
+ * global rwsem for read, and zram_remove() takes it for write before kfree.
+ */
+static DECLARE_RWSEM(zram_pp_devs_rwsem);
+
+static bool zram_pp_should_stop(void)
+{
+	if (fatal_signal_pending(current))
+		return true;
+	return (current->flags & PF_KTHREAD) &&
+	       (kthread_should_stop() || freezing(current));
+}
+
 static void mark_idle(struct zram *zram, ktime_t cutoff)
 {
 	int is_idle = 1;
@@ -381,6 +406,12 @@ static void mark_idle(struct zram *zram, ktime_t cutoff)
 	int index;
 
 	for (index = 0; index < nr_pages; index++) {
+		/* Arunika: a full-device walk; yield, and give way to a stop */
+		if (!(index & 4095)) {
+			cond_resched();
+			if (zram_pp_should_stop())
+				return;
+		}
 		/*
 		 * Do not mark ZRAM_SAME slots as ZRAM_IDLE, because no
 		 * post-processing (recompress, writeback) happens to the
@@ -1989,6 +2020,11 @@ static int zram_bvec_write(struct zram *zram, struct bio_vec *bvec,
 #define RECOMPRESS_IDLE		(1 << 0)
 #define RECOMPRESS_HUGE		(1 << 1)
 
+/*
+ * Arunika: long post-processing loops give way to kthread_stop() and the PM
+ * freezer when zram_recompd runs them (it freezes in its wait, with no locks
+ * held), and to a fatal signal for a writing task.
+ */
 static int scan_slots_for_recompress(struct zram *zram, u32 mode, u32 prio_max,
 				     struct zram_pp_ctl *ctl)
 {
@@ -1997,6 +2033,12 @@ static int scan_slots_for_recompress(struct zram *zram, u32 mode, u32 prio_max,
 
 	for (index = 0; index < nr_pages; index++) {
 		bool ok = true;
+
+		if (!(index & 4095)) {
+			cond_resched();
+			if (zram_pp_should_stop())
+				return -EINTR;
+		}
 
 		zram_slot_lock(zram, index);
 		if (!zram_allocated(zram, index))
@@ -2239,6 +2281,104 @@ relock:
 	return 0;
 }
 
+/*
+ * Arunika: the work of recompress_store(), shared with zram_recompd. The
+ * caller holds init_lock for read and has checked init_done(). Returns 0
+ * or -errno.
+ */
+static ssize_t zram_recompress_locked(struct zram *zram, u32 mode,
+				      u32 threshold, u32 prio, u32 prio_max,
+				      const char *algo, u64 num_recomp_pages)
+{
+	struct zram_pp_ctl *ctl = NULL;
+	struct zram_pp_slot *pps;
+	struct page *page = NULL;
+	ssize_t ret;
+
+	/* Do not permit concurrent post-processing actions. */
+	if (atomic_xchg(&zram->pp_in_progress, 1))
+		return -EAGAIN;
+
+	if (algo) {
+		bool found = false;
+
+		for (; prio < ZRAM_MAX_COMPS; prio++) {
+			if (!zram->comp_algs[prio])
+				continue;
+
+			if (!strcmp(zram->comp_algs[prio], algo)) {
+				prio_max = prio + 1;
+				found = true;
+				break;
+			}
+		}
+
+		if (!found) {
+			ret = -EINVAL;
+			goto out;
+		}
+	}
+
+	prio_max = min(prio_max, (u32)zram->num_active_comps);
+	if (prio >= prio_max) {
+		ret = -EINVAL;
+		goto out;
+	}
+
+	page = alloc_page(GFP_KERNEL);
+	if (!page) {
+		ret = -ENOMEM;
+		goto out;
+	}
+
+	ctl = init_pp_ctl();
+	if (!ctl) {
+		ret = -ENOMEM;
+		goto out;
+	}
+
+	ret = scan_slots_for_recompress(zram, mode, prio_max, ctl);
+	if (ret)
+		goto out;
+
+	while ((pps = select_pp_slot(ctl))) {
+		int err = 0;
+
+		if (!num_recomp_pages)
+			break;
+		if (zram_pp_should_stop()) {
+			release_pp_slot(zram, pps);
+			ret = -EINTR;
+			break;
+		}
+
+		zram_slot_lock(zram, pps->index);
+		if (!zram_test_flag(zram, pps->index, ZRAM_PP_SLOT))
+			goto next;
+
+		err = recompress_slot(zram, pps->index, page,
+				      &num_recomp_pages, threshold,
+				      prio, prio_max);
+next:
+		zram_slot_unlock(zram, pps->index);
+		release_pp_slot(zram, pps);
+
+		if (err) {
+			ret = err;
+			break;
+		}
+
+		cond_resched();
+	}
+
+out:
+	if (page)
+		__free_page(page);
+	release_pp_ctl(zram, ctl);
+	atomic_set(&zram->pp_in_progress, 0);
+	return ret;
+}
+
 static ssize_t recompress_store(struct device *dev,
 				struct device_attribute *attr,
 				const char *buf, size_t len)
@@ -2246,11 +2386,8 @@ static ssize_t recompress_store(struct device *dev,
 	struct zram *zram = dev_to_zram(dev);
 	char *args, *param, *val, *algo = NULL;
 	u64 num_recomp_pages = ULLONG_MAX;
-	struct zram_pp_ctl *ctl = NULL;
-	struct zram_pp_slot *pps;
 	u32 mode = 0, threshold = 0;
 	u32 prio, prio_max;
-	struct page *page = NULL;
 	ssize_t ret;
 
 	prio = ZRAM_SECONDARY_COMP;
@@ -2320,90 +2457,65 @@ static ssize_t recompress_store(struct device *dev,
 
 	down_read(&zram->init_lock);
 	if (!init_done(zram)) {
-		ret = -EINVAL;
-		goto release_init_lock;
-	}
-
-	/* Do not permit concurrent post-processing actions. */
-	if (atomic_xchg(&zram->pp_in_progress, 1)) {
 		up_read(&zram->init_lock);
-		return -EAGAIN;
+		return -EINVAL;
 	}
+	ret = zram_recompress_locked(zram, mode, threshold, prio, prio_max,
+				     algo, num_recomp_pages);
+	up_read(&zram->init_lock);
+	return ret ? ret : len;
+}
 
-	if (algo) {
-		bool found = false;
+#if defined(CONFIG_XRING_ZRAM_MEMCG_WRITEBACK)
+/*
+ * Arunika: one idle pass for zram_recompd over every initialised device with
+ * a secondary algorithm: recompress the slots still idle since the previous
+ * pass (if @recompress), then mark all slots idle again. zram_index_mutex is
+ * only held to find the next device and take zram_pp_devs_rwsem and its
+ * init_lock for read (the order of hot_remove_store()); zram_remove() waits
+ * for zram_pp_devs_rwsem before it frees the device. Returns -EAGAIN if a device
+ * was busy with other post-processing (its idle marks are then kept, so the
+ * caller can retry soon), -EINTR if stopped or freezing, else 0.
+ */
+int zram_recompd_idle_pass(bool recompress)
+{
+	struct zram *zram;
+	int id = 0, ret = 0;
 
-		for (; prio < ZRAM_MAX_COMPS; prio++) {
-			if (!zram->comp_algs[prio])
-				continue;
+	for (;;) {
+		ssize_t err = 0;
 
-			if (!strcmp(zram->comp_algs[prio], algo)) {
-				prio_max = prio + 1;
-				found = true;
-				break;
-			}
+		mutex_lock(&zram_index_mutex);
+		zram = idr_get_next(&zram_index_idr, &id);
+		if (zram) {
+			down_read(&zram_pp_devs_rwsem);
+			down_read(&zram->init_lock);
 		}
-
-		if (!found) {
-			ret = -EINVAL;
-			goto release_init_lock;
-		}
-	}
-
-	prio_max = min(prio_max, (u32)zram->num_active_comps);
-	if (prio >= prio_max) {
-		ret = -EINVAL;
-		goto release_init_lock;
-	}
-
-	page = alloc_page(GFP_KERNEL);
-	if (!page) {
-		ret = -ENOMEM;
-		goto release_init_lock;
-	}
-
-	ctl = init_pp_ctl();
-	if (!ctl) {
-		ret = -ENOMEM;
-		goto release_init_lock;
-	}
-
-	scan_slots_for_recompress(zram, mode, prio_max, ctl);
-
-	ret = len;
-	while ((pps = select_pp_slot(ctl))) {
-		int err = 0;
-
-		if (!num_recomp_pages)
+		mutex_unlock(&zram_index_mutex);
+		if (!zram)
 			break;
 
-		zram_slot_lock(zram, pps->index);
-		if (!zram_test_flag(zram, pps->index, ZRAM_PP_SLOT))
-			goto next;
-
-		err = recompress_slot(zram, pps->index, page,
-				      &num_recomp_pages, threshold,
-				      prio, prio_max);
-next:
-		zram_slot_unlock(zram, pps->index);
-		release_pp_slot(zram, pps);
-
-		if (err) {
-			ret = err;
-			break;
+		if (init_done(zram) && zram->num_active_comps > 1) {
+			if (recompress)
+				err = zram_recompress_locked(zram, RECOMPRESS_IDLE, 0,
+							     ZRAM_SECONDARY_COMP,
+							     zram->num_active_comps,
+							     NULL, ULLONG_MAX);
+			if (err == -EAGAIN || err == -EINTR)
+				ret = ret ?: err;
+			else
+				mark_idle(zram, 0);
 		}
-
+		up_read(&zram->init_lock);
+		up_read(&zram_pp_devs_rwsem);
+		id++;
+		if (zram_pp_should_stop())
+			return -EINTR;
 		cond_resched();
 	}
-
-release_init_lock:
-	if (page)
-		__free_page(page);
-	release_pp_ctl(zram, ctl);
-	atomic_set(&zram->pp_in_progress, 0);
-	up_read(&zram->init_lock);
 	return ret;
 }
+#endif
 
 #if defined(CONFIG_XRING_ZRAM_MEMCG) && defined(CONFIG_XRING_ZRAM_MEMCG_WRITEBACK)
 /*
@@ -2433,7 +2545,7 @@ long zram_recompress_gid(struct zram_group *zgroup, unsigned short gid,
 	unsigned long index;
 	struct page *page;
 	long done = 0;
-	int err = 0;
+	int err = 0, nomem = 0;
 
 	if (!gid || gid >= zgroup->nr_grps)
 		return -EINVAL;
@@ -2458,7 +2570,7 @@ long zram_recompress_gid(struct zram_group *zgroup, unsigned short gid,
 	for (index = 0; index < zgroup->nr_objs; index++) {
 		if (!(index & 4095)) {
 			cond_resched();
-			if (fatal_signal_pending(current)) {
+			if (zram_pp_should_stop()) {
 				err = -EINTR;
 				break;
 			}
@@ -2483,8 +2595,22 @@ long zram_recompress_gid(struct zram_group *zgroup, unsigned short gid,
 				done++;
 		}
 		zram_slot_unlock(zram, index);
+		/*
+		 * zs_malloc() does not reclaim here (no sleeping allocation
+		 * with a compression stream held): when memory is short, give
+		 * kswapd a moment and retry this object a few times rather
+		 * than giving up on the whole memcg at the first failure.
+		 */
+		if (err == -ENOMEM && nomem < 8 && !zram_pp_should_stop()) {
+			nomem++;
+			err = 0;
+			msleep(20);
+			index--;	/* the loop's index++ brings it back */
+			continue;
+		}
 		if (err)
 			break;
+		nomem = 0;
 	}
 	__free_page(page);
 out:
@@ -3050,6 +3176,10 @@ static int zram_remove(struct zram *zram)
 	 */
 	zram_reset_device(zram);
 
+	/* no zram_recompd idle pass may still be using this device */
+	down_write(&zram_pp_devs_rwsem);
+	up_write(&zram_pp_devs_rwsem);
+
 	put_disk(zram->disk);
 	kfree(zram);
 	return 0;
@@ -3172,6 +3302,9 @@ static int zram_xring_init(void)
 	if (ret)
 		goto err_sc;
 #endif
+	/* Arunika: not fatal; zram works without it */
+	if (zram_recompd_init())
+		pr_warn("zram_recompd did not start\n");
 	return 0;
 
 #ifdef CONFIG_XRING_ZRAM_XSWAPD
@@ -3193,6 +3326,7 @@ err_mctrl:
 
 static void zram_xring_exit(void)
 {
+	zram_recompd_exit();
 #ifdef CONFIG_XRING_ZRAM_XSWAPD
 	xswapd_exit();
 #endif

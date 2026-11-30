@@ -31,6 +31,11 @@ struct memcg_ctrl {
 #endif
 
 	unsigned long last_fault;
+
+	/* Arunika: zram_recompd frozen-app state (that thread only) */
+	u64 recomp_csw;
+	unsigned int recomp_frozen_ticks;
+	bool recomp_done;
 };
 
 struct mctrl_group_param {

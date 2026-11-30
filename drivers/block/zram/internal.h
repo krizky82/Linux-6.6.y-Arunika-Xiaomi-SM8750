@@ -43,6 +43,15 @@ static inline long zram_recompress_gid(struct zram_group *zgroup,
 #endif
 #endif
 
+#if defined(CONFIG_XRING_ZRAM_MEMCG_WRITEBACK) && defined(CONFIG_ZRAM_MULTI_COMP)
+int zram_recompd_init(void);
+void zram_recompd_exit(void);
+int zram_recompd_idle_pass(bool recompress);
+#else
+static inline int zram_recompd_init(void) { return 0; }
+static inline void zram_recompd_exit(void) { }
+#endif
+
 #ifdef CONFIG_XRING_SMART_CACHE
 int smart_cache_init(void);
 void smart_cache_exit(void);

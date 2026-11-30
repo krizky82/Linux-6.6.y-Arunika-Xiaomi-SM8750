@@ -195,13 +195,14 @@ unsigned long zgroup_memcg_wb(struct mem_cgroup *memcg, unsigned long sz_to_wb,
 /*
  * Arunika: recompress a memcg's zram objects with the secondary algorithm
  * on every zgroup device (memory.xswapd.recompress). Returns the number of
- * objects recompressed, or the first error when none were.
+ * objects recompressed; a retryable error (-EAGAIN, -EINTR, -ENOMEM) on any
+ * device takes precedence, other errors show only when nothing was done.
  */
 long zgroup_memcg_recompress(struct mem_cgroup *memcg, u32 threshold)
 {
 	struct zram_group *zgroup;
 	unsigned short gid = memcg ? mem_cgroup_id(memcg) : 0;
-	long ret, done = 0, err = 0;
+	long ret, done = 0, err = 0, retry = 0;
 
 	if (!gid)
 		return -EINVAL;
@@ -209,13 +210,21 @@ long zgroup_memcg_recompress(struct mem_cgroup *memcg, u32 threshold)
 	down_read(&zgroup_rwsem);
 	list_for_each_entry(zgroup, &zgroup_head, list) {
 		ret = zram_recompress_gid(zgroup, gid, threshold);
-		if (ret < 0)
-			err = err ?: ret;
-		else
+		if (ret >= 0) {
 			done += ret;
+		} else if (ret == -EAGAIN || ret == -EINTR || ret == -ENOMEM) {
+			/* a device to retry: report it even if others did work */
+			retry = retry ?: ret;
+			if (ret == -EINTR)
+				break;
+		} else {
+			err = err ?: ret;
+		}
 	}
 	up_read(&zgroup_rwsem);
 
+	if (retry)
+		return retry;
 	return done ?: err;
 }
 

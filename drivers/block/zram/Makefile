@@ -13,5 +13,8 @@ zram-$(CONFIG_XRING_ZRAM_MEMCG)		+= zgroup.o ilist.o mctrl.o
 zram-$(CONFIG_XRING_ZRAM_MEMCG_WRITEBACK) += zgroup_wb.o
 zram-$(CONFIG_XRING_ZRAM_XSWAPD)	+= xswapd.o
 zram-$(CONFIG_XRING_SMART_CACHE)	+= smart_cache.o
+ifeq ($(CONFIG_XRING_ZRAM_MEMCG_WRITEBACK)$(CONFIG_ZRAM_MULTI_COMP),yy)
+zram-y					+= recompd.o
+endif
 
 obj-$(CONFIG_ZRAM)	+=	zram.o
