@@ -383966,6 +383966,15 @@ elf_symbol {
   full_name: "_trace_android_rvh_mapping_shrinkable"
 }
 elf_symbol {
+  id: 0x0733c42f
+  name: "_trace_android_vh_record_pcpu_rwsem_rdheld_starttime"
+  is_defined: true
+  symbol_type: FUNCTION
+  crc: 0x40de03ce
+  type_id: 0x1438d84d
+  full_name: "_trace_android_vh_record_pcpu_rwsem_rdheld_starttime"
+}
+elf_symbol {
   id: 0x993e379e
   name: "_trace_android_vh_record_pcpu_rwsem_starttime"
   is_defined: true
@@ -451070,6 +451079,7 @@ interface {
   symbol_id: 0x97b98e85
   symbol_id: 0x7c570dc6
   symbol_id: 0xaabe18ee
+  symbol_id: 0x0733c42f
   symbol_id: 0x993e379e
   symbol_id: 0x86a88093
   symbol_id: 0xfbb6649f
