@@ -81,6 +81,7 @@ extern int ns_get_path_cb(struct path *path, ns_get_path_helper_t ns_get_cb,
 
 extern bool ns_match(const struct ns_common *ns, dev_t dev, ino_t ino);
 
+int open_namespace(struct ns_common *ns);
 extern int ns_get_name(char *buf, size_t size, struct task_struct *task,
 			const struct proc_ns_operations *ns_ops);
 extern void nsfs_init(void);

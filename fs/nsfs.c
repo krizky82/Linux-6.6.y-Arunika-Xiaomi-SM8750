@@ -184,6 +184,28 @@ int open_related_ns(struct ns_common *ns,
 
 	return fd;
 }
+
+static struct ns_common *ns_get_self(struct ns_common *ns)
+{
+	refcount_inc(&ns->count);
+	return ns;
+}
+
+/**
+ * open_namespace - open a namespace
+ * @ns: the namespace to open
+ *
+ * This will consume a reference to @ns independent of success or failure.
+ *
+ * Return: A file descriptor on success or a negative error code on failure.
+ */
+int open_namespace(struct ns_common *ns)
+{
+	int fd = open_related_ns(ns, ns_get_self);
+
+	ns->ops->put(ns);
+	return fd;
+}
 EXPORT_SYMBOL_GPL(open_related_ns);
 
 static long ns_ioctl(struct file *filp, unsigned int ioctl,
