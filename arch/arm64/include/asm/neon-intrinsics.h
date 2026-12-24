@@ -30,7 +30,21 @@
  * genksyms execute.
  */
 #ifndef __GENKSYMS__
+/*
+ * Since clang 24 these FP8 helpers are compiler builtins that take
+ * [unsigned] long. arm_neon.h declares them with [u]int64_t, which is
+ * [unsigned] long long here (see above), so the declarations conflict.
+ * The kernel does not use them: rename the declarations out of the way.
+ */
+#if defined(CONFIG_CC_IS_CLANG) && CONFIG_CLANG_VERSION >= 240000
+#define __arm_set_fpm_lscale	__kernel_unused_arm_set_fpm_lscale
+#define __arm_set_fpm_nscale	__kernel_unused_arm_set_fpm_nscale
+#define __arm_set_fpm_lscale2	__kernel_unused_arm_set_fpm_lscale2
+#endif
 #include <arm_neon.h>
+#undef __arm_set_fpm_lscale
+#undef __arm_set_fpm_nscale
+#undef __arm_set_fpm_lscale2
 #endif
 
 #ifdef CONFIG_CC_IS_CLANG
