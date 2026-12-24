@@ -170,6 +170,7 @@ static void vh_mem_cgroup_css_online(void *data,
 	if (!mctrl)
 		return;
 
+	zgroup_reset_memcg_events(memcg);
 	mctrl_score_update(mctrl);
 }
 

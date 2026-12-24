@@ -120,6 +120,33 @@ unsigned long zgroup_get_memcg_stat(struct mem_cgroup *memcg,
 	return size;
 }
 
+/*
+ * Arunika: memcg ids are reused, and the counters that only grow stayed with
+ * the id: a new memcg started with the faults and drops of a dead one, and
+ * xswapd skipped it as refaulting too much. Called for a memcg coming online,
+ * from a vendor hook, so it must not sleep; the lock is only ever held for
+ * writing while a device is set up or reset.
+ */
+void zgroup_reset_memcg_events(struct mem_cgroup *memcg)
+{
+	unsigned short gid = mem_cgroup_id(memcg);
+	struct zram_group *zgroup;
+
+	if (!gid || !down_read_trylock(&zgroup_rwsem))
+		return;
+	list_for_each_entry(zgroup, &zgroup_head, list) {
+		if (gid >= zgroup->nr_grps)
+			continue;
+		atomic64_set(&zgroup->stats[gid].obj_fault, 0);
+		atomic64_set(&zgroup->stats[gid].obj_drop, 0);
+#ifdef CONFIG_XRING_ZRAM_MEMCG_WRITEBACK
+		atomic64_set(&zgroup->stats[gid].wb_fault, 0);
+		atomic64_set(&zgroup->stats[gid].wb_drop, 0);
+#endif
+	}
+	up_read(&zgroup_rwsem);
+}
+
 #ifdef CONFIG_XRING_ZRAM_MEMCG_WRITEBACK
 static unsigned long __zgroup_memcg_wb(struct zram_group *zgroup, u16 gid,
 				       unsigned long sz_to_wb,
