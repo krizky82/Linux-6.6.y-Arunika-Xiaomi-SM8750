@@ -1289,30 +1289,15 @@ static int __comp_algorithm_store(struct zram *zram, u32 prio, const char *buf)
 	return 0;
 }
 
-static int comp_params_store(struct zram *zram, u32 prio, s32 level,
-			     const char *dict_path)
+/* Takes over @dict (vmalloc'ed or NULL). Caller holds init_lock for write. */
+static void comp_params_store(struct zram *zram, u32 prio, s32 level,
+			      void *dict, size_t dict_sz)
 {
-	ssize_t sz = 0;
-
 	comp_params_reset(zram, prio);
 
-	if (dict_path) {
-		sz = read_comp_algo_dictionary(&zram->params[prio].dict, dict_path);
-		if (sz < 0) {
-			pr_err("failed to load dictionary %s (err=%zd)\n",
-			       dict_path, sz);
-			return sz;
-		}
-		if (sz == 0) {
-			pr_err("failed to load dictionary %s (empty file)\n",
-			       dict_path);
-			return -EINVAL;
-		}
-	}
-
-	zram->params[prio].dict_sz = sz;
+	zram->params[prio].dict = dict;
+	zram->params[prio].dict_sz = dict_sz;
 	zram->params[prio].level = level;
-	return 0;
 }
 
 static ssize_t algorithm_params_store(struct device *dev,
@@ -1323,7 +1308,9 @@ static ssize_t algorithm_params_store(struct device *dev,
 	s32 prio = ZRAM_PRIMARY_COMP, level = ZCOMP_PARAM_NO_LEVEL;
 	char *args, *param, *val, *algo = NULL, *dict_path = NULL;
 	struct zram *zram = dev_to_zram(dev);
-	int ret;
+	void *dict = NULL;
+	ssize_t dict_sz = 0;
+	int ret = 0;
 
 	args = skip_spaces(buf);
 	while (*args) {
@@ -1357,6 +1344,26 @@ static ssize_t algorithm_params_store(struct device *dev,
 		}
 	}
 
+	/*
+	 * Arunika: read the file before taking init_lock: it can be any path,
+	 * also one of this device's own sysfs files, which take the lock.
+	 */
+	if (dict_path) {
+		dict_sz = read_comp_algo_dictionary(&dict, dict_path);
+		if (dict_sz <= 0) {
+			pr_err("failed to load dictionary %s (err=%zd)\n",
+			       dict_path, dict_sz);
+			return dict_sz ? dict_sz : -EINVAL;
+		}
+	}
+
+	/* Arunika: live compressors point into zram->params, see disksize_store() */
+	down_write(&zram->init_lock);
+	if (init_done(zram)) {
+		ret = -EBUSY;
+		goto out;
+	}
+
 	/* Lookup priority by algorithm name */
 	if (algo) {
 		s32 p;
@@ -1373,10 +1380,16 @@ static ssize_t algorithm_params_store(struct device *dev,
 		}
 	}
 
-	if (prio < ZRAM_PRIMARY_COMP || prio >= ZRAM_MAX_COMPS)
-		return -EINVAL;
+	if (prio < ZRAM_PRIMARY_COMP || prio >= ZRAM_MAX_COMPS) {
+		ret = -EINVAL;
+		goto out;
+	}
 
-	ret = comp_params_store(zram, prio, level, dict_path);
+	comp_params_store(zram, prio, level, dict, dict_sz);
+	dict = NULL;
+out:
+	up_write(&zram->init_lock);
+	vfree(dict);
 	return ret ? ret : len;
 }
 
@@ -2481,7 +2494,7 @@ static ssize_t recompress_store(struct device *dev,
  * was busy with other post-processing (its idle marks are then kept, so the
  * caller can retry soon), -EINTR if stopped or freezing, else 0.
  */
-int zram_recompd_idle_pass(bool recompress)
+int zram_recompd_idle_pass(bool recompress, u32 threshold)
 {
 	struct zram *zram;
 	int id = 0, ret = 0;
@@ -2501,11 +2514,12 @@ int zram_recompd_idle_pass(bool recompress)
 
 		if (init_done(zram) && zram->num_active_comps > 1) {
 			if (recompress)
-				err = zram_recompress_locked(zram, RECOMPRESS_IDLE, 0,
+				err = zram_recompress_locked(zram, RECOMPRESS_IDLE, threshold,
 							     ZRAM_SECONDARY_COMP,
 							     zram->num_active_comps,
 							     NULL, ULLONG_MAX);
-			if (err == -EAGAIN || err == -EINTR)
+			/* -ENOMEM too: keep the idle marks and retry soon */
+			if (err == -EAGAIN || err == -EINTR || err == -ENOMEM)
 				ret = ret ?: err;
 			else
 				mark_idle(zram, 0);
@@ -2546,41 +2560,63 @@ long zram_recompress_gid(struct zram_group *zgroup, unsigned short gid,
 	struct zram *zram = zgroup->zram;
 	u64 num_recomp_pages = ULLONG_MAX;
 	u32 prio = ZRAM_SECONDARY_COMP, prio_max, old_prio;
-	unsigned long index;
+	u32 i;
 	struct page *page;
 	long done = 0;
 	int err = 0, nomem = 0;
 
 	if (!gid || gid >= zgroup->nr_grps)
 		return -EINVAL;
+	/* not -EINVAL: recompd must retry once the threshold is corrected */
 	if (threshold >= huge_class_size)
-		return -EINVAL;
+		return -ERANGE;
+
+	/* trylock avoids AB-BA deadlock with zram_reset_device (init_lock -> zgroup_rwsem) */
+	if (!down_read_trylock(&zram->init_lock))
+		return -EAGAIN;
+
+	if (!init_done(zram)) {
+		err = -EINVAL;
+		goto out_unlock;
+	}
 	prio_max = min_t(u32, ZRAM_MAX_COMPS, READ_ONCE(zram->num_active_comps));
-	if (prio >= prio_max)
-		return -EINVAL;		/* no secondary algorithm */
+	if (prio >= prio_max) {
+		err = -EINVAL;		/* no secondary algorithm */
+		goto out_unlock;
+	}
 	if (atomic_read(&zgroup->stats[gid].obj_pages) <= 0)
-		return 0;
+		goto out_unlock;
 
 	/* no concurrent writeback/recompress (same rule as recompress_store) */
-	if (atomic_xchg(&zram->pp_in_progress, 1))
-		return -EAGAIN;
+	if (atomic_xchg(&zram->pp_in_progress, 1)) {
+		err = -EAGAIN;
+		goto out_unlock;
+	}
 
 	page = alloc_page(GFP_KERNEL);
 	if (!page) {
 		err = -ENOMEM;
-		goto out;
+		goto out_pp;
 	}
 
-	for (index = 0; index < zgroup->nr_objs; index++) {
-		if (!(index & 4095)) {
+	/*
+	 * Scan the slot owner array. Walking zgroup's per-gid ilist would
+	 * hold its bit spinlock, with preemption off, for the whole memcg.
+	 */
+	for (i = 0; i < zgroup->nr_objs; ) {
+		u32 index = i;
+
+		if (!(i & 4095)) {
 			cond_resched();
 			if (zram_pp_should_stop()) {
 				err = -EINTR;
 				break;
 			}
 		}
-		if (READ_ONCE(zgroup->memcg_ids[index]) != gid)
+		if (READ_ONCE(zgroup->memcg_ids[index]) != gid) {
+			i++;
 			continue;
+		}
 
 		zram_slot_lock(zram, index);
 		if (zram_allocated(zram, index) &&
@@ -2609,16 +2645,18 @@ long zram_recompress_gid(struct zram_group *zgroup, unsigned short gid,
 			nomem++;
 			err = 0;
 			msleep(20);
-			index--;	/* the loop's index++ brings it back */
-			continue;
+			continue;	/* retry the same slot */
 		}
 		if (err)
 			break;
 		nomem = 0;
+		i++;
 	}
 	__free_page(page);
-out:
+out_pp:
 	atomic_set(&zram->pp_in_progress, 0);
+out_unlock:
+	up_read(&zram->init_lock);
 	return err ? err : done;
 }
 #endif
@@ -3355,7 +3393,7 @@ static void destroy_devices(void)
 	cpuhp_remove_multi_state(CPUHP_ZCOMP_PREPARE);
 }
 
-static int __init zram_init(void)
+static int __init __zram_init(void)
 {
 	struct zram_table_entry zram_te;
 	int ret;
@@ -3406,6 +3444,26 @@ out_error:
 	return ret;
 }
 
+static int __init zram_init(void)
+{
+	int ret;
+
+#ifdef CONFIG_ZRAM_PRIVATE_ZSMALLOC
+	/* before anything can create a pool */
+	ret = zs_private_init();
+	if (ret) {
+		pr_err("private zsmalloc init failed: %d\n", ret);
+		return ret;
+	}
+#endif
+	ret = __zram_init();
+#ifdef CONFIG_ZRAM_PRIVATE_ZSMALLOC
+	if (ret)
+		zs_private_exit();
+#endif
+	return ret;
+}
+
 static void __exit zram_exit(void)
 {
 #ifdef CONFIG_XRING_ZRAM_MEMCG
@@ -3413,6 +3471,10 @@ static void __exit zram_exit(void)
 		zram_xring_exit();
 #endif
 	destroy_devices();
+#ifdef CONFIG_ZRAM_PRIVATE_ZSMALLOC
+	/* every pool is gone with the devices */
+	zs_private_exit();
+#endif
 }
 
 module_init(zram_init);

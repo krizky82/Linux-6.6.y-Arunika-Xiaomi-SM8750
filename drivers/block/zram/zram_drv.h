@@ -22,6 +22,12 @@
 #include <linux/spinlock.h>
 #include <linux/crypto.h>
 
+#ifdef CONFIG_ZRAM_PRIVATE_ZSMALLOC
+/* zsmalloc_private.c: mm/zsmalloc.c built into zram, nothing exported */
+int zs_private_init(void);
+void zs_private_exit(void);
+#endif
+
 #include "zcomp.h"
 
 struct zram_group;

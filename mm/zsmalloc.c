@@ -348,7 +348,7 @@ static void record_obj(unsigned long handle, unsigned long obj)
 
 /* zpool driver */
 
-#ifdef CONFIG_ZPOOL
+#if defined(CONFIG_ZPOOL) && !defined(ZSMALLOC_PRIVATE)
 
 static void *zs_zpool_create(const char *name, gfp_t gfp)
 {
@@ -423,7 +423,7 @@ static struct zpool_driver zs_zpool_driver = {
 };
 
 MODULE_ALIAS("zpool-zsmalloc");
-#endif /* CONFIG_ZPOOL */
+#endif /* CONFIG_ZPOOL && !ZSMALLOC_PRIVATE */
 
 /* per-cpu VM mapping areas for zspage accesses that cross page boundaries */
 static DEFINE_PER_CPU(struct mapping_area, zs_map_area) = {
@@ -541,7 +541,7 @@ static inline unsigned long zs_stat_get(struct size_class *class, int type)
 
 #ifdef CONFIG_ZSMALLOC_STAT
 
-static void __init zs_stat_init(void)
+static void __init __maybe_unused zs_stat_init(void)
 {
 	if (!debugfs_initialized()) {
 		pr_warn("debugfs not available, stat dir not created\n");
@@ -551,7 +551,7 @@ static void __init zs_stat_init(void)
 	zs_stat_root = debugfs_create_dir("zsmalloc", NULL);
 }
 
-static void __exit zs_stat_exit(void)
+static void __exit __maybe_unused zs_stat_exit(void)
 {
 	debugfs_remove_recursive(zs_stat_root);
 }
@@ -642,11 +642,11 @@ static void zs_pool_stat_destroy(struct zs_pool *pool)
 }
 
 #else /* CONFIG_ZSMALLOC_STAT */
-static void __init zs_stat_init(void)
+static void __init __maybe_unused zs_stat_init(void)
 {
 }
 
-static void __exit zs_stat_exit(void)
+static void __exit __maybe_unused zs_stat_exit(void)
 {
 }
 
@@ -849,16 +849,19 @@ unlock:
 	return 0;
 }
 
-static void __free_zspage(struct zs_pool *pool, struct size_class *class,
-				struct zspage *zspage)
+/*
+ * Arunika: release the pages of a zspage that is already off its fullness list
+ * and whose pages are locked. Does not need pool->lock: the page locks keep
+ * migration out, and compaction only finds zspages through the lists. The
+ * caller accounts for it in the class and pool statistics.
+ */
+static void __free_zspage_lockless(struct zs_pool *pool, struct zspage *zspage)
 {
 	struct page *page, *next;
 	int fg;
 	unsigned int class_idx;
 
 	get_zspage_mapping(zspage, &class_idx, &fg);
-
-	assert_spin_locked(&pool->lock);
 
 	VM_BUG_ON(get_zspage_inuse(zspage));
 	VM_BUG_ON(fg != ZS_INUSE_RATIO_0);
@@ -875,6 +878,15 @@ static void __free_zspage(struct zs_pool *pool, struct size_class *class,
 	} while (page != NULL);
 
 	cache_free_zspage(pool, zspage);
+}
+
+/* As above, plus the statistics. Caller holds pool->lock. */
+static void __free_zspage(struct zs_pool *pool, struct size_class *class,
+				struct zspage *zspage)
+{
+	assert_spin_locked(&pool->lock);
+
+	__free_zspage_lockless(pool, zspage);
 
 	class_stat_dec(class, ZS_OBJS_ALLOCATED, class->objs_per_zspage);
 	atomic_long_sub(class->pages_per_zspage, &pool->pages_allocated);
@@ -1449,7 +1461,7 @@ static void obj_free(int class_size, unsigned long obj)
 
 void zs_free(struct zs_pool *pool, unsigned long handle)
 {
-	struct zspage *zspage;
+	struct zspage *zspage, *zspage_to_free = NULL;
 	struct page *f_page;
 	unsigned long obj;
 	struct size_class *class;
@@ -1472,10 +1484,24 @@ void zs_free(struct zs_pool *pool, unsigned long handle)
 	obj_free(class->size, obj);
 
 	fullness = fix_fullness_group(class, zspage);
-	if (fullness == ZS_INUSE_RATIO_0)
-		free_zspage(pool, class, zspage);
+	if (fullness == ZS_INUSE_RATIO_0) {
+		if (trylock_zspage(zspage)) {
+			remove_zspage(class, zspage, ZS_INUSE_RATIO_0);
+			class_stat_dec(class, ZS_OBJS_ALLOCATED,
+				       class->objs_per_zspage);
+			zspage_to_free = zspage;
+		} else {
+			kick_deferred_free(pool);
+		}
+	}
 
 	spin_unlock(&pool->lock);
+
+	/* page freeing may wait on zone->lock: do it without pool->lock */
+	if (zspage_to_free) {
+		__free_zspage_lockless(pool, zspage_to_free);
+		atomic_long_sub(class->pages_per_zspage, &pool->pages_allocated);
+	}
 	cache_free_handle(pool, handle);
 }
 EXPORT_SYMBOL_GPL(zs_free);
@@ -2324,6 +2350,34 @@ void zs_destroy_pool(struct zs_pool *pool)
 }
 EXPORT_SYMBOL_GPL(zs_destroy_pool);
 
+#ifdef ZSMALLOC_PRIVATE
+/*
+ * Private copy linked into another module (zram.ko, see
+ * drivers/block/zram/zsmalloc_private.c), next to a zsmalloc.ko that may
+ * already be loaded: that one owns CPUHP_MM_ZS_PREPARE and the zpool name,
+ * so take a dynamic hotplug state and leave zpool alone. The host module
+ * calls zs_private_init()/zs_private_exit().
+ */
+static enum cpuhp_state zs_cpuhp_state;
+
+int __init zs_private_init(void)
+{
+	int ret;
+
+	ret = cpuhp_setup_state(CPUHP_BP_PREPARE_DYN, "mm/zsmalloc-private:prepare",
+				zs_cpu_prepare, zs_cpu_dead);
+	if (ret < 0)
+		return ret;
+	zs_cpuhp_state = ret;
+	/* no debugfs stats: "zsmalloc" belongs to the other copy */
+	return 0;
+}
+
+void zs_private_exit(void)
+{
+	cpuhp_remove_state(zs_cpuhp_state);
+}
+#else /* !ZSMALLOC_PRIVATE */
 static int __init zs_init(void)
 {
 	int ret;
@@ -2360,3 +2414,4 @@ module_exit(zs_exit);
 
 MODULE_LICENSE("Dual BSD/GPL");
 MODULE_AUTHOR("Nitin Gupta <ngupta@vflare.org>");
+#endif /* ZSMALLOC_PRIVATE */

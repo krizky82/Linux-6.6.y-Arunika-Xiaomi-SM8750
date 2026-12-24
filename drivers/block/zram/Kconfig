@@ -2,7 +2,7 @@
 config ZRAM
 	tristate "Compressed RAM block device support"
 	depends on BLOCK && SYSFS && MMU
-	select ZSMALLOC
+	select ZSMALLOC if !ZRAM_PRIVATE_ZSMALLOC
 	help
 	  Creates virtual block devices called /dev/zramX (X = 0, 1, ...).
 	  Pages written to these disks are compressed and stored in memory
@@ -19,6 +19,14 @@ config ZRAM_BACKEND_LZ4
 	depends on ZRAM
 	select LZ4_COMPRESS
 	select LZ4_DECOMPRESS
+
+config ZRAM_BACKEND_LZ4KD
+	bool "lz4kd compression support"
+	depends on ZRAM
+	help
+	  Huawei's LZ4KD, vendored under drivers/block/zram/lz4kd. Handles
+	  pages of up to 4KB only. Selectable through comp_algorithm or as
+	  the default compressor.
 
 config ZRAM_BACKEND_LZ4HC
 	bool "lz4hc compression support"
@@ -90,6 +98,10 @@ config ZRAM_DEF_COMP_842
 	bool "842"
 	depends on ZRAM_BACKEND_842
 
+config ZRAM_DEF_COMP_LZ4KD
+	bool "lz4kd"
+	depends on ZRAM_BACKEND_LZ4KD
+
 endchoice
 
 config ZRAM_DEF_COMP
@@ -102,6 +114,7 @@ config ZRAM_DEF_COMP
 	default "zstd" if ZRAM_DEF_COMP_ZSTD
 	default "deflate" if ZRAM_DEF_COMP_DEFLATE
 	default "842" if ZRAM_DEF_COMP_842
+	default "lz4kd" if ZRAM_DEF_COMP_LZ4KD
 	default "unset-value"
 
 config ZRAM_WRITEBACK
@@ -145,6 +158,19 @@ config ZRAM_MULTI_COMP
 	  re-compress pages using a potentially slower but more effective
 	  compression algorithm. Note, that IDLE page recompression
 	  requires ZRAM_TRACK_ENTRY_ACTIME.
+
+config ZRAM_PRIVATE_ZSMALLOC
+	bool "Build a private zsmalloc into zram"
+	depends on ZRAM
+	help
+	  Link mm/zsmalloc.c into zram.ko with nothing exported, like
+	  X-Ring's xr_zram.ko, instead of using the zsmalloc.ko module. zram
+	  then loads next to a vendor zsmalloc.ko with a different ABI (on
+	  Xiaomi SM8850 its zs_malloc takes an extra argument), which other
+	  vendor modules such as node_cache.ko keep using. The private copy
+	  uses a dynamic CPU hotplug state and registers no zpool driver.
+
+	  If unsure, say N.
 
 config XRING_ZRAM_MEMCG
 	bool

@@ -265,7 +265,8 @@ static int zgroup_crypt_page(struct crypto_skcipher *tfm,
 	int ret;
 
 	memset(&iv, 0, sizeof(iv));
-	iv.index = cpu_to_le64(sp->index);
+	/* Arunika: the device sector is the same for write and read and unique */
+	iv.index = cpu_to_le64(sector);
 
 	req = skcipher_request_alloc(tfm, GFP_NOIO);
 	if (!req) {
@@ -1856,8 +1857,11 @@ static struct crypto_skcipher *zgroup_alloc_tfm(void)
 	}
 
 out:
-	if (ret && tfm)
+	if (ret && tfm) {
 		crypto_free_skcipher(tfm);
+		/* the caller tests the result: do not hand back a freed tfm */
+		tfm = NULL;
+	}
 
 	memzero_explicit(key, sizeof(key));
 
@@ -1934,8 +1938,11 @@ static int zgroup_init_key(struct zgroup_bdev *d,
 		goto out;
 
 out:
-	if (ret && ci->blk_key)
+	if (ret && ci->blk_key) {
 		kfree_sensitive(ci->blk_key);
+		/* zgroup_bdev_free() evicts and frees a non-NULL key again */
+		ci->blk_key = NULL;
+	}
 
 	memzero_explicit(raw_key, sizeof(raw_key));
 

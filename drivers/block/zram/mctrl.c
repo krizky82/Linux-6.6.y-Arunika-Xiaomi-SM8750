@@ -49,6 +49,16 @@ next:
 	if (list_empty(pos))
 		goto unlock;
 
+#ifdef CONFIG_XRING_SMART_CACHE
+	/*
+	 * Arunika: score_head and level_head share ->list. If @prev moved to
+	 * the other list, end the walk: following it would reach that list's
+	 * head and treat it as a memcg_ctrl.
+	 */
+	if (prev && !!MEMCG_OEM_DATA(prev)->level != level)
+		goto unlock;
+#endif
+
 	if (pos->next == head)
 		goto unlock;
 
@@ -112,11 +122,12 @@ static int memcg_ctrl_alloc(struct mem_cgroup *memcg, bool atomic)
 		return -ENOMEM;
 
 	INIT_LIST_HEAD(&mctrl->list);
+	mctrl->magic = MEMCG_CTRL_MAGIC;
 	mctrl->memcg = memcg;
 	/* percentage */
 	mctrl->refault_ratio = 50;
 
-	ori_mctrl = (atomic64_t *)&memcg->android_oem_data1[1];
+	ori_mctrl = (atomic64_t *)&memcg->android_oem_data1[0];
 	if (atomic64_cmpxchg(ori_mctrl, 0, (u64)mctrl) != 0)
 		kfree(mctrl);
 
@@ -127,10 +138,11 @@ static void memcg_ctrl_free(struct mem_cgroup *memcg)
 {
 	struct memcg_ctrl *mctrl = MEMCG_OEM_DATA(memcg);
 
-	if (!mctrl)
+	if (!mctrl || mctrl->magic != MEMCG_CTRL_MAGIC || mctrl->memcg != memcg)
 		return;
 
-	memcg->android_oem_data1[1] = 0;
+	mctrl->magic = 0;
+	memcg->android_oem_data1[0] = 0;
 	kfree(mctrl);
 }
 
@@ -138,6 +150,7 @@ static void vh_mem_cgroup_alloc(void *data, struct mem_cgroup *memcg)
 {
 	int ret;
 
+	/* vendor hooks run with preemption disabled: must not sleep */
 	ret = memcg_ctrl_alloc(memcg, true);
 	if (ret)
 		pr_notice("alloc memcg_ctrl fail(%d) in atomic, try later", ret);
@@ -285,7 +298,7 @@ static u64 mctrl_score_read(struct cgroup_subsys_state *css,
 	struct memcg_ctrl *mctrl = MEMCG_OEM_DATA(memcg);
 
 	if (!mctrl)
-		return -EPERM;
+		return 0;
 
 	return mctrl->score;
 }
@@ -356,6 +369,9 @@ static int mctrl_level_write(struct cgroup_subsys_state *css,
 
 	if (val > MEMCG_LEVEL_MAX)
 		return -EINVAL;
+	/* Arunika: smart_cache moves pages from a cache memcg to the root */
+	if (val && mem_cgroup_is_root(memcg))
+		return -EINVAL;
 
 	if (!mctrl) {
 		ret = memcg_ctrl_alloc(memcg, false);
@@ -380,7 +396,7 @@ static u64 mctrl_level_read(struct cgroup_subsys_state *css,
 	struct memcg_ctrl *mctrl = MEMCG_OEM_DATA(memcg);
 
 	if (!mctrl)
-		return -EPERM;
+		return 0;
 
 	return mctrl->level;
 }
@@ -409,7 +425,7 @@ static u64 mctrl_max_read(struct cgroup_subsys_state *css, struct cftype *cft)
 	struct memcg_ctrl *mctrl = MEMCG_OEM_DATA(memcg);
 
 	if (!mctrl)
-		return -EPERM;
+		return 0;
 
 	return mctrl->max << PAGE_SHIFT;
 }
@@ -473,7 +489,7 @@ static u64 mctrl_comp_ratio_read(struct cgroup_subsys_state *css,
 	struct memcg_ctrl *mctrl = MEMCG_OEM_DATA(memcg);
 
 	if (!mctrl)
-		return -EPERM;
+		return 0;
 
 	return mctrl->comp_ratio;
 }
@@ -503,7 +519,7 @@ static u64 mctrl_wb_ratio_read(struct cgroup_subsys_state *css,
 	struct memcg_ctrl *mctrl = MEMCG_OEM_DATA(memcg);
 
 	if (!mctrl)
-		return -EPERM;
+		return 0;
 
 	return mctrl->wb_ratio;
 }
@@ -533,7 +549,7 @@ static u64 mctrl_refault_ratio_read(struct cgroup_subsys_state *css,
 	struct memcg_ctrl *mctrl = MEMCG_OEM_DATA(memcg);
 
 	if (!mctrl)
-		return -EPERM;
+		return 50;
 
 	return mctrl->refault_ratio;
 }
@@ -578,6 +594,10 @@ static ssize_t mctrl_group_param_write(struct kernfs_open_file *of, char *buf,
 
 	if (min_score > MEMCG_SCORE_MAX || max_score > MEMCG_SCORE_MAX ||
 	    min_score > max_score)
+		return -EINVAL;
+
+	/* percentages, same limits as the per-memcg setters */
+	if (comp_ratio > 100 || wb_ratio > 100 || refault_ratio > 100)
 		return -EINVAL;
 
 	mctrl_params[level].min_score = min_score;

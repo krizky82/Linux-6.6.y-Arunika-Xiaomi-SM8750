@@ -370,6 +370,7 @@ void do_traversal_all_lruvec(void);
 extern unsigned int bucket_order __read_mostly;
 void unpack_shadow(void *shadow, int *memcgidp, pg_data_t **pgdat,
 			    unsigned long *evictionp, bool *workingsetp);
+void mem_cgroup_cancel_charge(struct mem_cgroup *memcg, unsigned int nr_pages);
 int mem_cgroup_move_account(struct folio *folio,
 			    bool compound,
 			    struct mem_cgroup *from,

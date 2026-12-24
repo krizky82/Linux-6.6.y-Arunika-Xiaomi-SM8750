@@ -40,9 +40,15 @@
 #undef pr_fmt
 #define pr_fmt(fmt) "smart_cache: " fmt
 
-/* HACK: need to avoid conflict with i_state flag in fs.h */
-#define I_CACHE_LEVEL_SHIFT	50
+/*
+ * HACK: need to avoid conflict with i_state flag in fs.h
+ * fs.h uses the low bits of i_state (up to I_LRU_ISOLATING).
+ */
+#define I_CACHE_LEVEL_SHIFT	I_SMART_CACHE_SHIFT
 #define I_CACHE_LEVEL_MASK	(((1UL << MEMCG_LEVEL_MAX) - 1) << I_CACHE_LEVEL_SHIFT)
+static_assert(I_LRU_ISOLATING < (1UL << I_CACHE_LEVEL_SHIFT));
+static_assert(I_CACHE_LEVEL_SHIFT + MEMCG_LEVEL_MAX <= 32);
+static_assert(I_CACHE_LEVEL_MASK == I_SMART_CACHE);
 
 /* HACK: should be defined in page-flags.h */
 #define PF_HEAD(page, enforce)	PF_POISONED_CHECK(compound_head(page))
@@ -73,7 +79,7 @@ struct smart_cache_info {
 static struct smart_cache_info sci;
 
 /* HACK: copy from memcontrol.c */
-void folio_putback_lru(struct folio *folio)
+static void folio_putback_lru(struct folio *folio)
 {
 	folio_add_lru(folio);
 	folio_put(folio);		/* drop ref from isolate */
@@ -111,6 +117,31 @@ static bool sc_isolate_folio(struct lruvec *lruvec, struct folio *folio)
 }
 
 /* TODO: need lru_add_drain ? */
+/*
+ * Arunika: mem_cgroup_move_account() moves a folio between memcgs but leaves
+ * the charge behind; the root is not charged, so uncharge @from here. The
+ * folio's reference on @from is dropped by the move, hence the extra one.
+ * mem_cgroup_cancel_charge() is not exported: a modular build keeps the charge.
+ */
+static int sc_move_to_root(struct folio *folio, struct mem_cgroup *from)
+{
+#ifndef MODULE
+	unsigned int nr_pages = folio_nr_pages(folio);
+#endif
+	int ret;
+
+	css_get(&from->css);
+	ret = mem_cgroup_move_account(folio, folio_test_large(folio), from,
+				      root_mem_cgroup);
+#ifndef MODULE
+	if (!ret)
+		mem_cgroup_cancel_charge(from, nr_pages);
+#endif
+	css_put(&from->css);
+
+	return ret;
+}
+
 static unsigned long sc_shrink_lruvec(struct mem_cgroup *memcg,
 				      struct lruvec *lruvec,
 				      unsigned long nr_to_scan)
@@ -157,8 +188,7 @@ static unsigned long sc_shrink_lruvec(struct mem_cgroup *memcg,
 			if (!folio_trylock(folio))
 				goto put;
 
-			if (!mem_cgroup_move_account(folio, folio_test_large(folio),
-						     memcg, root_mem_cgroup))
+			if (!sc_move_to_root(folio, memcg))
 				nr_move += folio_nr_pages(folio);
 
 			folio_unlock(folio);
@@ -218,8 +248,7 @@ static unsigned long sc_shrink_mglruvec(struct mem_cgroup *memcg, struct lruvec 
 			if (!folio_trylock(folio))
 				goto put;
 
-			if (!mem_cgroup_move_account(folio, folio_test_large(folio),
-						     memcg, root_mem_cgroup))
+			if (!sc_move_to_root(folio, memcg))
 				nr_move += folio_nr_pages(folio);
 
 			folio_unlock(folio);
@@ -380,7 +409,6 @@ static void vh_filemap_add_folio(void *data, struct address_space *mapping,
 static void vh_mem_cgroup_charge(void *data, struct folio *folio,
 				 struct mem_cgroup **memcg)
 {
-	unsigned long level_mask;
 	unsigned int level;
 	struct mem_cgroup *cache_memcg;
 	struct address_space *mapping;
@@ -389,7 +417,8 @@ static void vh_mem_cgroup_charge(void *data, struct folio *folio,
 		return;
 
 	mapping = folio->private;
-	level_mask = (mapping->host->i_state & I_CACHE_LEVEL_MASK);
+	if (unlikely(!mapping || !mapping->host))
+		goto out;
 	for (level = 1; level < MEMCG_LEVEL_MAX + 1; level++) {
 		if (mapping->host->i_state &
 		    1UL << (I_CACHE_LEVEL_SHIFT + level - 1))
@@ -603,8 +632,7 @@ static int sc_file_shrink_folio(struct folio *folio, struct list_head *list)
 		return 0;
 	}
 
-	if (mem_cgroup_move_account(folio, folio_test_large(folio), memcg,
-				    root_mem_cgroup)) {
+	if (sc_move_to_root(folio, memcg)) {
 		sci.memcg_move_fail_cnt++;
 		pr_debug("SC: mem_cgroup_move_account fail, try after, memcg_move_fail_cnt=%lu\n", sci.memcg_move_fail_cnt);
 		folio_unlock(folio);
