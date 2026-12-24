@@ -5,6 +5,7 @@
 #include <linux/namei.h>
 #include <linux/fs_context.h>
 #include <linux/fs_parser.h>
+#include <linux/sched.h>
 #include <linux/posix_acl_xattr.h>
 #include <linux/seq_file.h>
 #include <linux/xattr.h>
@@ -45,7 +46,7 @@ MODULE_PARM_DESC(metacopy,
 
 static bool __read_mostly ovl_override_creds_def = true;
 module_param_named(override_creds, ovl_override_creds_def, bool, 0644);
-MODULE_PARM_DESC(ovl_override_creds_def,
+MODULE_PARM_DESC(override_creds,
 		 "Use mounter's credentials for accesses");
 
 enum ovl_opt {
@@ -727,6 +728,14 @@ int ovl_init_fs_context(struct fs_context *fc)
 	ofs->config.nfs_export		= ovl_nfs_export_def;
 	ofs->config.xino		= ovl_xino_def();
 	ofs->config.metacopy		= ovl_metacopy_def;
+	/*
+	 * Arunika: ACK lost this default when the options moved to fs_context.
+	 * Android's init mounts its system overlays without the option and has
+	 * been running with it off since then, so keep it off for init: with it
+	 * on, all access to them would depend on init's SELinux permissions.
+	 */
+	ofs->config.override_creds	= ovl_override_creds_def &&
+					  !is_global_init(current);
 
 	fc->s_fs_info		= ofs;
 	fc->fs_private		= ctx;

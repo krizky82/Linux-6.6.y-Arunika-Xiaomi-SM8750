@@ -534,7 +534,7 @@ static int ovl_mmap(struct file *file, struct vm_area_struct *vma)
 	old_cred = ovl_override_creds(file_inode(file)->i_sb);
 	ret = security_mmap_backing_file(vma, realfile, user_file);
 	if (ret) {
-		revert_creds(old_cred);
+		ovl_revert_creds(file_inode(file)->i_sb, old_cred);
 		return ret;
 	}
 	ret = call_mmap(vma->vm_file, vma);
@@ -639,7 +639,7 @@ static loff_t ovl_copyfile(struct file *file_in, loff_t pos_in,
 	if (unlikely(inode_in->i_sb != inode_out->i_sb)) {
 		old_cred = ovl_override_creds(inode_in->i_sb);
 		ret = rw_verify_area(READ, real_in.file, &pos_in, len);
-		revert_creds(old_cred);
+		ovl_revert_creds(inode_in->i_sb, old_cred);
 		if (unlikely(ret)) {
 			fdput(real_in);
 			fdput(real_out);
