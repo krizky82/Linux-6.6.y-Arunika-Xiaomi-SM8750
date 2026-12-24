@@ -225,6 +225,12 @@ static unsigned long xswapd_shrink_anon(pg_data_t *pgdat,
 	unsigned int reclaim_op = MEMCG_RECLAIM_MAY_SWAP |
 				  MEMCG_RECLAIM_PROACTIVE;
 
+	/*
+	 * Arunika: memcg_anon_pages() reads flushed counters only; the periodic
+	 * flush is a deferrable work and may be late.
+	 */
+	mem_cgroup_flush_stats_ratelimited(NULL);
+
 	shrink_time = jiffies;
 	max_shrink_interval = msecs_to_jiffies(get_memcg_shrink_interval());
 
@@ -1119,6 +1125,8 @@ static int xswapd_iter_stat_show(struct seq_file *m, void *v)
 	unsigned long nr_ext, nr_wb, sz_wb, fault_wb, drop_wb;
 #endif
 
+	mem_cgroup_flush_stats(NULL);
+
 	seq_puts(m, "[name] score nr_anon nr_comp sz_comp fault_comp drop_comp last_fault");
 #ifdef CONFIG_XRING_ZRAM_MEMCG_WRITEBACK
 	seq_puts(m, " nr_ext, nr_wb, sz_wb, fault_wb drop_wb");
@@ -1176,6 +1184,10 @@ static void xswapd_reclaim_pages(struct mem_cgroup *memcg,
 	reclaim_op |= MEMCG_RECLAIM_PROACTIVE;
 
 	while (nr_reclaimed < nr_to_reclaim && !xswapd_stop_reclaim()) {
+		/* Arunika: let the writer be killed or frozen */
+		if (signal_pending(current))
+			break;
+
 		reclaimed_window = try_to_free_mem_cgroup_pages(memcg,
 								reclaim_window,
 								GFP_KERNEL,
@@ -1231,6 +1243,14 @@ static ssize_t xswapd_reclaim_write(struct kernfs_open_file *of, char *buf,
 	/* MB to pages */
 	reclaim_window <<= PAGES_PER_MB_SHIFT;
 	nr_to_reclaim <<= PAGES_PER_MB_SHIFT;
+
+	/*
+	 * Arunika: the counts below cap the request, and only a flush brings
+	 * them up to date. Without it a group that was just filled counts 0
+	 * pages: nothing is reclaimed, but the write succeeds. Not
+	 * mem_cgroup_flush_stats(), which skips small changes.
+	 */
+	cgroup_rstat_flush(memcg->css.cgroup);
 
 	nr_can_reclaim = xswapd_stat_memcg_pages(memcg, type);
 	/* active means both active and inactive are reclaimed */
