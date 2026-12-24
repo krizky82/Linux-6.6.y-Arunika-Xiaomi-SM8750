@@ -374,7 +374,7 @@ static int nm_d_revalidate_common(struct inode *parent_inode, const struct qstr 
     struct nm_node *parent_node = NULL;
     struct inode *inode = READ_ONCE(dentry->d_inode);
     struct nm_dir_ops *iop = NULL;
-    struct nm_rule *rule;
+    struct nm_rule *rule = NULL;
     bool has_rule = false, whiteout = false, match_rule = false, uid_blocked = false;
     uid_t fsuid;
 
@@ -392,18 +392,25 @@ static int nm_d_revalidate_common(struct inode *parent_inode, const struct qstr 
     }
 
     struct nm_inode_info *bound = inode && nm_inode_is_virtual(inode) ? rcu_dereference(inode->i_private) : NULL;
+    if (unlikely(!bound && (!parent_node || !rcu_access_pointer(parent_node->children)))) {
+        rcu_read_unlock();
+        return nm_call_orig_revalidate(nm_get_orig_dops(iop), parent_inode, name, dentry, flags);
+    }
+
     struct nm_node *node = bound ? bound->node : NULL;
     if (!node || READ_ONCE(node->parent) != parent_node || !nm_child_matches(node, name->name, name->len) || !rcu_access_pointer(node->rules))
         node = (parent_node && rcu_access_pointer(parent_node->children)) ? nm_find_child(parent_node, name->name, name->len) : NULL;
-    if (node && !(uid_blocked = nm_is_uid_blocked_rcu((fsuid = current_fsuid().val))) && (rule = nm_select_rule(node, fsuid))) {
-        has_rule = true;
-        if (rule->flags & NM_FLAG_WHITEOUT)
-            whiteout = true;
-        else if (inode && nm_inode_is_virtual(inode)) {
-            if (rule->flags & NM_FLAG_IS_DIR)
-                match_rule = nm_inode_matches_binding(inode, &rule->r_path, node, rule->flags & NM_FLAG_OPAQUE);
-            else
-                match_rule = nm_binding_matches_rule(inode, rule);
+    if (node) {
+        struct nm_rule_array *arr = rcu_dereference(node->rules);
+        if (likely(!nm_uid_check_live()) && arr && !arr->uid_count) rule = arr->rules;
+        else if (!(uid_blocked = nm_is_uid_blocked_rcu((fsuid = current_fsuid().val)))) rule = nm_select_rule(node, fsuid);
+        if (rule) {
+            has_rule = true;
+            if (rule->flags & NM_FLAG_WHITEOUT) whiteout = true;
+            else if (inode && nm_inode_is_virtual(inode)) {
+                if (rule->flags & NM_FLAG_IS_DIR) match_rule = nm_inode_matches_binding(inode, &rule->r_path, node, rule->flags & NM_FLAG_OPAQUE);
+                else match_rule = nm_binding_matches_rule(inode, rule);
+            }
         }
     }
     rcu_read_unlock();
@@ -524,13 +531,22 @@ out:
 /** Iterate / Readdir **/
 static inline bool nm_node_needs_proxy(struct nm_node *node, struct nm_rule_array *rules);
 
+struct nm_proxy_target {
+    struct nm_node *node;
+    const char *name;
+    u8 len;
+};
+
 struct nm_proxy_ctx {
     struct dir_context ctx;
     struct dir_context *orig_ctx;
     struct nm_node *dir_node;
-    struct nm_node *fast_node;
-    const char *fast_name;
-    u8 fast_len;
+    union {
+        struct nm_proxy_target fast;
+        struct nm_proxy_target *targets;
+    };
+    int nr_targets;
+    bool many;
     uid_t fsuid;
     bool stopped;
     bool native_view;
@@ -548,17 +564,21 @@ static NM_ACTOR_RET nm_actor_proxy(struct dir_context *ctx, const char *name, in
 {
     struct nm_proxy_ctx *proxy = container_of(ctx, struct nm_proxy_ctx, ctx);
     struct dir_context *orig_ctx = proxy->orig_ctx;
-    struct nm_node *fast_node = proxy->fast_node;
     NM_ACTOR_RET ret;
 
     if (likely(namelen > 0 && !(namelen <= 2 && name[0] == '.' && (namelen == 1 || name[1] == '.')))) {
-        if (fast_node) {
-            if ((u8)namelen == proxy->fast_len && !memcmp(name, proxy->fast_name, proxy->fast_len)) {
-                rcu_guard();
-                struct nm_rule *rule = nm_select_rule(fast_node, proxy->fsuid);
-                if (unlikely(rule && (!proxy->native_view || nm_rule_needs_readdir(fast_node, rule)))) {
-                    proxy->ctx.pos = offset;
-                    return NM_ACTOR_CONTINUE;
+        if (likely(proxy->nr_targets)) {
+            int n = proxy->nr_targets;
+            struct nm_proxy_target *t = proxy->many ? proxy->targets : &proxy->fast;
+            for (int i = 0; i < n; i++, t++) {
+                if ((int)t->len == namelen && !memcmp(name, t->name, t->len)) {
+                    rcu_guard();
+                    struct nm_rule *rule = nm_select_rule(t->node, proxy->fsuid);
+                    if (unlikely(rule && (!proxy->native_view || nm_rule_needs_readdir(t->node, rule)))) {
+                        proxy->ctx.pos = offset;
+                        return NM_ACTOR_CONTINUE;
+                    }
+                    break;
                 }
             }
         } else {
@@ -703,33 +723,60 @@ static int nm_iterate_view(struct file *file, struct dir_context *ctx, const str
         .ctx.actor = nm_actor_proxy, .ctx.pos = ctx->pos, .orig_ctx = ctx,
         .dir_node = dir_node, .fsuid = fsuid, .native_view = native_view,
     };
-    if (needs_proxy_count == 1) {
+    struct nm_proxy_target *targets = NULL;
+    if (needs_proxy_count > 0) {
+        if (needs_proxy_count > 1)
+            targets = kcalloc(needs_proxy_count, sizeof(*targets), GFP_KERNEL);
         rcu_guard();
         struct nm_child_array *arr = rcu_dereference(dir_node->children);
         if (arr) {
-            struct nm_node *fn = NULL;
-            if (arr->count == 1) fn = nm_entries(arr)[0].node;
-            else {
-                for (u32 i = 0; i < (u32)arr->count; i++) {
+            if (needs_proxy_count == 1) {
+                struct nm_node *fn = NULL;
+                if (arr->count == 1) fn = nm_entries(arr)[0].node;
+                else {
+                    for (u32 i = 0; i < (u32)arr->count; i++) {
+                        struct nm_node *cand = nm_entries(arr)[i].node;
+                        struct nm_rule_array *rules = rcu_dereference(cand->rules);
+                        if (!nm_node_needs_proxy(cand, rules)) continue;
+                        if (fn) { fn = NULL; break; }
+                        fn = cand;
+                    }
+                }
+                if (fn && fn->name_len > 0 && fn->name_len <= NAME_MAX) {
+                    atomic_inc(&fn->refs);
+                    proxy_ctx.fast.node = fn;
+                    proxy_ctx.fast.name = nm_node_name(fn);
+                    proxy_ctx.fast.len = (u8)fn->name_len;
+                    proxy_ctx.nr_targets = 1;
+                }
+            } else if (targets) {
+                int n = 0;
+                for (u32 i = 0; i < (u32)arr->count && n < needs_proxy_count; i++) {
                     struct nm_node *cand = nm_entries(arr)[i].node;
                     struct nm_rule_array *rules = rcu_dereference(cand->rules);
-                    if (!nm_node_needs_proxy(cand, rules)) continue;
-                    if (fn) { fn = NULL; break; }
-                    fn = cand;
+                    if (!nm_node_needs_proxy(cand, rules) || cand->name_len <= 0 || cand->name_len > NAME_MAX) continue;
+                    atomic_inc(&cand->refs);
+                    targets[n].node = cand;
+                    targets[n].name = nm_node_name(cand);
+                    targets[n].len = (u8)cand->name_len;
+                    n++;
                 }
-            }
-            if (fn && fn->name_len > 0 && fn->name_len <= NAME_MAX) {
-                atomic_inc(&fn->refs);
-                proxy_ctx.fast_node = fn;
-                proxy_ctx.fast_name = nm_node_name(fn);
-                proxy_ctx.fast_len = (u8)fn->name_len;
+                proxy_ctx.targets = targets;
+                proxy_ctx.nr_targets = n;
+                proxy_ctx.many = true;
             }
         }
     }
     loff_t prev_pos = ctx->pos;
     res = nm_call_iterate(real_file, &proxy_ctx.ctx, fop);
     ctx->pos = proxy_ctx.ctx.pos;
-    if (needs_proxy_count == 1) nm_node_put(proxy_ctx.fast_node);
+    if (targets) {
+        for (int i = 0; i < proxy_ctx.nr_targets; i++)
+            nm_node_put(targets[i].node);
+        kfree(targets);
+    } else if (proxy_ctx.nr_targets == 1) {
+        nm_node_put(proxy_ctx.fast.node);
+    }
     if (res < 0 || proxy_ctx.stopped) return res;
     if (nm_is_immutable_fs(file_inode(real_file)->i_sb)) {
         if (ctx->pos < i_size_read(file_inode(real_file))) return res;

@@ -14,9 +14,9 @@ NOMOUNT_COMMITS := $(shell \
     fi)
 
 # Vendored into fs/nomount (no NoMount .git here): pin the commit count of
-# NoMount dev 06873ee (890 commits), so the version reads "24 (890)".
+# NoMount dev 3c8e224 (895 commits), so the version reads "24 (895)".
 ifeq ($(NOMOUNT_COMMITS),)
-NOMOUNT_COMMITS := 890
+NOMOUNT_COMMITS := 895
 endif
 
 ifneq ($(NOMOUNT_COMMITS),)
