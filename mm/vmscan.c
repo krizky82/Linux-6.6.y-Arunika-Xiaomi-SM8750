@@ -5305,7 +5305,6 @@ static int lru_gen_memcg_seg(struct lruvec *lruvec)
 static bool sort_folio(struct lruvec *lruvec, struct folio *folio, struct scan_control *sc,
 		       int tier_idx)
 {
-	bool success;
 	bool dirty, writeback;
 	int gen = folio_lru_gen(folio);
 	int type = folio_is_file_lru(folio);
@@ -5320,15 +5319,6 @@ static bool sort_folio(struct lruvec *lruvec, struct folio *folio, struct scan_c
 	/* unevictable: let it through and the generic path will cull it */
 	if (!folio_evictable(folio))
 		return false;
-
-	/* dirty lazyfree */
-	if (type == LRU_GEN_FILE && folio_test_anon(folio) && folio_test_dirty(folio)) {
-		success = lru_gen_del_folio(lruvec, folio, true);
-		VM_WARN_ON_ONCE_FOLIO(!success, folio);
-		folio_set_swapbacked(folio);
-		lruvec_add_folio_tail(lruvec, folio);
-		return true;
-	}
 
 	/* promoted */
 	if (gen != lru_gen_from_seq(lrugen->min_seq[type])) {
@@ -5355,7 +5345,8 @@ static bool sort_folio(struct lruvec *lruvec, struct folio *folio, struct scan_c
 		return true;
 	}
 
-	dirty = folio_test_dirty(folio);
+	/* Lazyfree folios are never written back: reclaim sorts them out. */
+	dirty = !folio_test_anon(folio) && folio_test_dirty(folio);
 	writeback = folio_test_writeback(folio);
 	if (type == LRU_GEN_FILE && dirty) {
 		sc->nr.file_taken += delta;

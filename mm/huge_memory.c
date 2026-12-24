@@ -2945,9 +2945,10 @@ static bool __discard_anon_folio_pmd_locked(struct vm_area_struct *vma,
 	int ref_count, map_count;
 	pmd_t orig_pmd = *pmdp;
 
+	/* VM_DROPPABLE folios can be dropped dirty and never get swap backed. */
 	if (pmd_dirty(orig_pmd))
 		folio_set_dirty(folio);
-	if (folio_test_dirty(folio)) {
+	if (folio_test_dirty(folio) && !(vma->vm_flags & VM_DROPPABLE)) {
 		folio_set_swapbacked(folio);
 		return false;
 	}
@@ -2979,7 +2980,7 @@ static bool __discard_anon_folio_pmd_locked(struct vm_area_struct *vma,
 	 */
 	if (pmd_dirty(orig_pmd))
 		folio_set_dirty(folio);
-	if (folio_test_dirty(folio)) {
+	if (folio_test_dirty(folio) && !(vma->vm_flags & VM_DROPPABLE)) {
 		folio_set_swapbacked(folio);
 		set_pmd_at(mm, addr, pmdp, orig_pmd);
 		return false;

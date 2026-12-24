@@ -28,16 +28,11 @@
 #include <asm/cacheflush.h>
 #include <asm/signal32.h>
 #include <asm/vdso.h>
+#include <asm/vdso/vsyscall.h>
 
 enum vdso_abi {
 	VDSO_ABI_AA64,
 	VDSO_ABI_AA32,
-};
-
-enum vvar_pages {
-	VVAR_DATA_PAGE_OFFSET,
-	VVAR_TIMENS_PAGE_OFFSET,
-	VVAR_NR_PAGES,
 };
 
 struct vdso_abi_info {
@@ -195,6 +190,8 @@ static int __setup_additional_pages(enum vdso_abi abi,
 	void *ret;
 
 	BUILD_BUG_ON(VVAR_NR_PAGES != __VVAR_PAGES);
+	/* The RNG data follows the clock data in the vvar page. */
+	BUILD_BUG_ON(sizeof(vdso_data_store.data) > __VDSO_RND_DATA_OFFSET);
 
 	vdso_text_len = vdso_info[abi].vdso_pages << PAGE_SHIFT;
 	/* Be sure to map the data page */

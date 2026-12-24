@@ -1424,7 +1424,11 @@ void folio_add_new_anon_rmap(struct folio *folio, struct vm_area_struct *vma,
 	VM_BUG_ON_VMA(address < vma->vm_start ||
 			address + (nr << PAGE_SHIFT) > vma->vm_end, vma);
 
-	if (!folio_test_swapbacked(folio))
+	/*
+	 * VM_DROPPABLE mappings don't swap; instead they're just dropped when
+	 * under memory pressure.
+	 */
+	if (!folio_test_swapbacked(folio) && !(vma->vm_flags & VM_DROPPABLE))
 		__folio_set_swapbacked(folio);
 	__folio_set_anon(folio, vma, address, exclusive);
 
@@ -1908,7 +1912,13 @@ static bool try_to_unmap_one(struct folio *folio, struct vm_area_struct *vma,
 				 */
 				smp_rmb();
 
-				if (folio_test_dirty(folio)) {
+				/*
+				 * Unlike MADV_FREE mappings, VM_DROPPABLE ones
+				 * can be dropped even if they've been dirtied,
+				 * and never get swap backed.
+				 */
+				if (folio_test_dirty(folio) &&
+				    !(vma->vm_flags & VM_DROPPABLE)) {
 					/*
 					 * redirtied either using the page table or a previously
 					 * obtained GUP reference.
