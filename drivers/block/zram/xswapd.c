@@ -54,19 +54,16 @@ static void xswapd_get_events(unsigned long *ret)
 	int cpu;
 	int i;
 
-	cpus_read_lock();
-
 	memset(ret, 0, NR_XSWAPD_ITEMS * sizeof(unsigned long));
 
-	for_each_online_cpu(cpu) {
+	/* Arunika: offline CPUs keep their counts */
+	for_each_possible_cpu(cpu) {
 		struct xswapd_event_state *this = &per_cpu(xswapd_event_states,
 							   cpu);
 
 		for (i = 0; i < NR_XSWAPD_ITEMS; i++)
 			ret[i] += this->event[i];
 	}
-
-	cpus_read_unlock();
 }
 
 #define XCTRL_GET_PARAM(name)			\
@@ -436,12 +433,33 @@ static void xswapd_wb(void)
 static inline void xswapd_wb(void) {}
 #endif
 
+/* Arunika: protects xctrl.press_eventfd[] */
+static DEFINE_SPINLOCK(press_eventfd_lock);
+
+/* Takes over the reference on @ctx and drops the one it replaces */
+static void xswapd_pressure_set(enum xswapd_pressure_state state,
+				struct eventfd_ctx *ctx)
+{
+	struct eventfd_ctx *old;
+	unsigned long flags;
+
+	spin_lock_irqsave(&press_eventfd_lock, flags);
+	old = xctrl.press_eventfd[state];
+	xctrl.press_eventfd[state] = ctx;
+	spin_unlock_irqrestore(&press_eventfd_lock, flags);
+
+	if (old)
+		eventfd_ctx_put(old);
+}
+
 static void xswapd_pressure_signal(enum xswapd_pressure_state state)
 {
-	if (!xctrl.press_eventfd[state])
-		return;
+	unsigned long flags;
 
-	eventfd_signal(xctrl.press_eventfd[state], 1);
+	spin_lock_irqsave(&press_eventfd_lock, flags);
+	if (xctrl.press_eventfd[state])
+		eventfd_signal(xctrl.press_eventfd[state], 1);
+	spin_unlock_irqrestore(&press_eventfd_lock, flags);
 	pr_debug("mm press %d ", state);
 }
 
@@ -995,7 +1013,7 @@ static ssize_t xswapd_pressure_event_write(struct kernfs_open_file *of,
 	if (IS_ERR(evt_ctx))
 		return PTR_ERR(evt_ctx);
 
-	xctrl.press_eventfd[state] = evt_ctx;
+	xswapd_pressure_set(state, evt_ctx);
 
 	return nbytes;
 }
@@ -1149,7 +1167,7 @@ static int xswapd_iter_stat_show(struct seq_file *m, void *v)
 		nr_comp = zgroup_get_memcg_stat(memcg, ZGROUP_OBJ_PAGES);
 		sz_comp = zgroup_get_memcg_stat(memcg, ZGROUP_OBJ_SIZE);
 		fault_comp = zgroup_get_memcg_stat(memcg, ZGROUP_OBJ_FAULT);
-		drop_comp = zgroup_get_memcg_stat(NULL, ZGROUP_OBJ_DROP);
+		drop_comp = zgroup_get_memcg_stat(memcg, ZGROUP_OBJ_DROP);
 
 		seq_printf(m, "[%s] %u %lu %lu %lu %lu %lu %lu",
 			   mctrl->name, mctrl->score,
@@ -1161,7 +1179,7 @@ static int xswapd_iter_stat_show(struct seq_file *m, void *v)
 		nr_wb = zgroup_get_memcg_stat(memcg, ZGROUP_WB_PAGES);
 		sz_wb = zgroup_get_memcg_stat(memcg, ZGROUP_WB_SIZE);
 		fault_wb = zgroup_get_memcg_stat(memcg, ZGROUP_WB_FAULT);
-		drop_wb = zgroup_get_memcg_stat(NULL, ZGROUP_WB_DROP);
+		drop_wb = zgroup_get_memcg_stat(memcg, ZGROUP_WB_DROP);
 
 		seq_printf(m, " %lu %lu %lu %lu %lu",
 			   nr_ext, nr_wb, sz_wb, fault_wb, drop_wb);
@@ -1665,7 +1683,7 @@ int xswapd_init(void)
 	ret = cgroup_add_legacy_cftypes(&memory_cgrp_subsys, xswapd_files);
 	if (ret) {
 		pr_err("add xswapd_files fail: %d\n", ret);
-		goto err_cft;
+		goto err_run;
 	}
 
 	ret = xswapd_register_hooks();
@@ -1679,8 +1697,7 @@ int xswapd_init(void)
 	return ret;
 
 err_hook:
-	xswapd_unregister_hooks();
-err_cft:
+	/* Arunika: xswapd_register_hooks() has undone its own */
 	cgroup_rm_cftypes(xswapd_files);
 err_run:
 	stop_swapds();
@@ -1695,10 +1712,14 @@ err:
 
 void xswapd_exit(void)
 {
+	int i;
+
 	xswapd_unregister_hooks();
 	cgroup_rm_cftypes(xswapd_files);
 	stop_swapds();
 	cpuhp_remove_state_nocalls(xctrl.xswapd_cpuhp_state);
 	unregister_memory_notifier(&xswapd_notifier_block);
+	for (i = 0; i < NR_XSWAPD_PRESS_STATE; i++)
+		xswapd_pressure_set(i, NULL);
 	xswapd_free();
 }
