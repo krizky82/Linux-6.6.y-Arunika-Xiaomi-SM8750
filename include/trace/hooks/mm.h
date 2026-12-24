@@ -221,9 +221,6 @@ DECLARE_HOOK(android_vh_mem_cgroup_css_online,
 DECLARE_HOOK(android_vh_mem_cgroup_css_offline,
 	TP_PROTO(struct cgroup_subsys_state *css, struct mem_cgroup *memcg),
 	TP_ARGS(css, memcg));
-DECLARE_HOOK(android_vh_mem_cgroup_handle_over_high,
-	TP_PROTO(bool *record_psi),
-	TP_ARGS(record_psi));
 DECLARE_HOOK(android_vh_refault_filemap_add_folio,
 	TP_PROTO(struct folio *folio, void *shadow, gfp_t gfp, int *ret),
 	TP_ARGS(folio, shadow, gfp, ret));
@@ -356,9 +353,16 @@ DECLARE_HOOK(android_vh_smaps_swap_shared,
 DECLARE_HOOK(android_vh_show_smap_swap_shared,
 	TP_PROTO(struct seq_file *m, unsigned long swap_shared),
 	TP_ARGS(m, swap_shared));
+struct shrink_control;
+DECLARE_HOOK(android_vh_count_shadow_nodes,
+	TP_PROTO(struct shrink_control *sc, unsigned long *pages),
+	TP_ARGS(sc, pages));
 DECLARE_HOOK(android_vh_count_workingset_refault,
 	TP_PROTO(struct folio *folio),
 	TP_ARGS(folio));
+DECLARE_HOOK(android_vh_workingset_memcg_refault_skip_account,
+	TP_PROTO(struct folio *folio, struct lruvec *lruvec, bool *skip),
+	TP_ARGS(folio, lruvec, skip));
 DECLARE_HOOK(android_vh_alloc_pages_reclaim_bypass,
     TP_PROTO(gfp_t gfp_mask, int order, int alloc_flags,
 	int migratetype, struct page **page),
@@ -647,6 +651,10 @@ DECLARE_RESTRICTED_HOOK(android_rvh_swap_readpage_bdev_sync,
 	TP_PROTO(struct block_device *bdev, sector_t sector,
 		struct page *page, bool *read),
 	TP_ARGS(bdev, sector, page, read), 4);
+DECLARE_RESTRICTED_HOOK(android_rvh_swap_writepage_bdev_sync,
+	TP_PROTO(struct block_device *bdev, sector_t sector,
+		struct page *page, bool *written),
+	TP_ARGS(bdev, sector, page, written), 4);
 DECLARE_HOOK(android_vh_alloc_flags_cma_adjust,
 	TP_PROTO(gfp_t gfp_mask, unsigned int *alloc_flags),
 	TP_ARGS(gfp_mask, alloc_flags));
@@ -813,13 +821,6 @@ DECLARE_RESTRICTED_HOOK(android_rvh_read_swap_cache_async_timeout,
 DECLARE_HOOK(android_vh_mm_customize_longterm_pinnable,
 	TP_PROTO(struct folio *folio, bool *is_longterm_pinnable),
 	TP_ARGS(folio, is_longterm_pinnable));
-DECLARE_HOOK(android_vh_mm_migrate_one_page,
-	TP_PROTO(struct page *page, const vm_flags_t vm_flags),
-	TP_ARGS(page, vm_flags));
-DECLARE_HOOK(android_vh_mm_remove_migration_pte_bypass,
-	TP_PROTO(struct folio *dst, struct vm_area_struct *vma, unsigned long addr,
-		 struct folio *src, bool *bypass),
-	TP_ARGS(dst, vma, addr, src, bypass));
 DECLARE_HOOK(android_vh_mm_split_huge_page_bypass,
 	TP_PROTO(struct page *page, struct list_head *list, int *ret, bool *bypass),
 	TP_ARGS(page, list, ret, bypass));
@@ -865,6 +866,10 @@ DECLARE_HOOK(android_vh_migrate_pages_batch_break,
 DECLARE_HOOK(android_vh_migrate_batch_nr_pages,
 	TP_PROTO(struct list_head *head, int *nr_pages),
 	TP_ARGS(head, nr_pages));
+DECLARE_HOOK(android_vh_vmpressure_calc_level,
+	TP_PROTO(struct mem_cgroup *memcg, unsigned long scanned,
+		unsigned long reclaimed, unsigned int *level),
+	TP_ARGS(memcg, scanned, reclaimed, level));
 #endif /* _TRACE_HOOK_MM_H */
 
 /* This part must be outside protection */
