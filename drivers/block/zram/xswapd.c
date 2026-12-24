@@ -661,6 +661,14 @@ static int xswapd_notifier_call(struct notifier_block *nb,
 	struct memory_notify *arg = data;
 	int ret;
 
+	/*
+	 * Arunika: NUMA_NO_NODE unless the node gets its first or loses its
+	 * last memory. Otherwise its xswapd stays as it is: adding a block
+	 * started a second thread over the live one, removing one stopped it.
+	 */
+	if (arg->status_change_nid < 0)
+		return NOTIFY_OK;
+
 	switch (action) {
 	case MEM_ONLINE:
 		ret = run_xswapd(arg->status_change_nid);
