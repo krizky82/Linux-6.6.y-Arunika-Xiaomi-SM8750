@@ -1776,6 +1776,9 @@ static int genlmsg_mcast(struct sk_buff *skb, u32 portid, unsigned long group,
 	bool delivered = false;
 	int err;
 
+	/* Arunika: the caller's flags are not used, this can't sleep */
+	flags = GFP_ATOMIC;
+	rcu_read_lock();
 	for_each_net_rcu(net) {
 		if (prev) {
 			tmp = skb_clone(skb, flags);
@@ -1795,12 +1798,14 @@ static int genlmsg_mcast(struct sk_buff *skb, u32 portid, unsigned long group,
 	}
 
 	err = nlmsg_multicast(prev->genl_sock, skb, portid, group, flags);
+	rcu_read_unlock();
 	if (!err)
 		delivered = true;
 	else if (err != -ESRCH)
 		return err;
 	return delivered ? 0 : -ESRCH;
  error:
+	rcu_read_unlock();
 	kfree_skb(skb);
 	return err;
 }
