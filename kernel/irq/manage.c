@@ -879,12 +879,16 @@ static int set_irq_wake_real(unsigned int irq, unsigned int on)
  * Arunika: Xiaomi's prebuilt cnss2.ko (Wi-Fi) powers its device on, which
  * enables wake for this interrupt, before it has requested the interrupt (when
  * the firmware connects): that first enable does nothing, and the first
- * power-off is unbalanced, once per boot. Harmless, and the module can't be changed: no stack trace for it.
+ * power-off is unbalanced, once per boot. Harmless, and the module can't be
+ * changed: no stack trace for that one. Any later one is a real imbalance.
  */
 static bool irq_wake_known_unbalanced(struct irq_desc *desc)
 {
+	static atomic_t seen = ATOMIC_INIT(0);
+
 	return desc->action && desc->action->name &&
-	       !strcmp(desc->action->name, "wlan_dev_sol_irq");
+	       !strcmp(desc->action->name, "wlan_dev_sol_irq") &&
+	       !atomic_xchg(&seen, 1);
 }
 
 /**
@@ -935,8 +939,8 @@ int irq_set_irq_wake(unsigned int irq, unsigned int on)
 	} else {
 		if (desc->wake_depth == 0) {
 			if (irq_wake_known_unbalanced(desc))
-				pr_info_once("IRQ %d (%s): ignoring unbalanced wake disable\n",
-					     irq, desc->action->name);
+				pr_info("IRQ %d (%s): ignoring unbalanced wake disable\n",
+					irq, desc->action->name);
 			else
 				WARN(1, "Unbalanced IRQ %d wake disable\n", irq);
 		} else if (--desc->wake_depth == 0) {
