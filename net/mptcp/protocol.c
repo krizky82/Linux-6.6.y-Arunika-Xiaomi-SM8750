@@ -3359,9 +3359,9 @@ static int mptcp_disconnect(struct sock *sk, int flags)
 	 * as the msk is already in closed status.
 	 */
 	msk->timer_ival = TCP_RTO_MIN;
-	sk_stop_timer_sync(sk, &sk->mptcp_retransmit_timer);
+	sk_stop_timer_sync(sk, &icsk->icsk_retransmit_timer);
 	icsk->icsk_mtup.probe_timestamp = 0;
-	sk_stop_timer_sync(sk, &icsk->mptcp_tout_timer);
+	sk_stop_timer_sync(sk, &sk->sk_timer);
 
 	if (msk->token)
 		mptcp_event(MPTCP_EVENT_CLOSED, msk, NULL, GFP_KERNEL);
