@@ -320,6 +320,5 @@ implement memory dirty tracking in userspace:
     the pages as well.
 
 This kernel has no userfaultfd write-protection on arm64: no page is
-``PAGE_IS_WPALLOWED``, every populated page counts as ``PAGE_IS_WRITTEN``,
-``PM_SCAN_CHECK_WPASYNC`` fails with ``EPERM`` and ``PM_SCAN_WP_MATCHING`` alone
-matches nothing.
+``PAGE_IS_WPALLOWED`` or ``PAGE_IS_WRITTEN``, ``PM_SCAN_CHECK_WPASYNC`` fails with
+``EPERM`` and ``PM_SCAN_WP_MATCHING`` alone matches nothing.

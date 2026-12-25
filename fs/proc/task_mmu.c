@@ -2132,21 +2132,10 @@ static unsigned long pagemap_page_category(struct pagemap_scan_private *p,
 {
 	unsigned long categories = 0;
 
-	if (pte_none(pte)) {
-		/*
-		 * An unpopulated pte carries no uffd-wp marker, i.e. it is not
-		 * write-protected, the same condition under which the present
-		 * and swap cases below report PAGE_IS_WRITTEN.
-		 */
-		return PAGE_IS_WRITTEN;
-	}
-
 	if (pte_present(pte)) {
 		struct page *page;
 
 		categories |= PAGE_IS_PRESENT;
-		if (!pte_uffd_wp(pte))
-			categories |= PAGE_IS_WRITTEN;
 
 		if (p->masks_of_interest & PAGE_IS_FILE) {
 			page = vm_normal_page(vma, addr, pte);
@@ -2162,8 +2151,6 @@ static unsigned long pagemap_page_category(struct pagemap_scan_private *p,
 		swp_entry_t swp;
 
 		categories |= PAGE_IS_SWAPPED;
-		if (!pte_swp_uffd_wp_any(pte))
-			categories |= PAGE_IS_WRITTEN;
 
 		swp = pte_to_swp_entry(pte);
 		if (is_guard_swp_entry(swp))
@@ -2193,8 +2180,6 @@ static unsigned long pagemap_thp_category(struct pagemap_scan_private *p,
 		struct page *page;
 
 		categories |= PAGE_IS_PRESENT;
-		if (!pmd_uffd_wp(pmd))
-			categories |= PAGE_IS_WRITTEN;
 
 		if (p->masks_of_interest & PAGE_IS_FILE) {
 			page = vm_normal_page_pmd(vma, addr, pmd);
@@ -2210,8 +2195,6 @@ static unsigned long pagemap_thp_category(struct pagemap_scan_private *p,
 		swp_entry_t swp;
 
 		categories |= PAGE_IS_SWAPPED;
-		if (!pmd_swp_uffd_wp(pmd))
-			categories |= PAGE_IS_WRITTEN;
 		if (pmd_swp_soft_dirty(pmd))
 			categories |= PAGE_IS_SOFT_DIRTY;
 
@@ -2239,8 +2222,6 @@ static unsigned long pagemap_hugetlb_category(pte_t pte)
 	 */
 	if (pte_present(pte)) {
 		categories |= PAGE_IS_PRESENT;
-		if (!huge_pte_uffd_wp(pte))
-			categories |= PAGE_IS_WRITTEN;
 		if (!PageAnon(pte_page(pte)))
 			categories |= PAGE_IS_FILE;
 		if (is_zero_pfn(pte_pfn(pte)))
@@ -2249,8 +2230,6 @@ static unsigned long pagemap_hugetlb_category(pte_t pte)
 			categories |= PAGE_IS_SOFT_DIRTY;
 	} else if (is_swap_pte(pte)) {
 		categories |= PAGE_IS_SWAPPED;
-		if (!pte_swp_uffd_wp_any(pte))
-			categories |= PAGE_IS_WRITTEN;
 		if (pte_swp_soft_dirty(pte))
 			categories |= PAGE_IS_SOFT_DIRTY;
 	}
@@ -2290,20 +2269,24 @@ static int pagemap_scan_test_walk(unsigned long start, unsigned long end,
 	struct vm_area_struct *vma = walk->vma;
 	unsigned long vma_category = 0;
 
+#ifdef CONFIG_KSU_SUSFS_SUS_MAP
+	/*
+	 * Arunika: pagemap_read() and the maps files hide these too. First of
+	 * all checks: a hidden mapping must look like no mapping.
+	 */
+	if (vma->vm_file && SUSFS_IS_INODE_SUS_MAP(file_inode(vma->vm_file)))
+		return 1;
+#endif
+
 	/*
 	 * Arunika: arm64 has no uffd write-protection in 6.6, so no VMA can
-	 * be PAGE_IS_WPALLOWED. Answer like upstream does for such a VMA.
+	 * be PAGE_IS_WPALLOWED and no page is ever PAGE_IS_WRITTEN. Answer
+	 * like upstream does for such a VMA.
 	 */
 	if (p->arg.flags & PM_SCAN_CHECK_WPASYNC)
 		return -EPERM;
 	if (p->arg.flags & PM_SCAN_WP_MATCHING)
 		return 1;
-
-#ifdef CONFIG_KSU_SUSFS_SUS_MAP
-	/* Arunika: pagemap_read() and the maps files hide these too */
-	if (vma->vm_file && SUSFS_IS_INODE_SUS_MAP(file_inode(vma->vm_file)))
-		return 1;
-#endif
 
 	if (vma->vm_flags & VM_PFNMAP)
 		return 1;
@@ -2623,6 +2606,7 @@ static long do_pagemap_scan(struct mm_struct *mm, unsigned long uarg)
 		if (ret)
 			break;
 
+		p.arg.walk_end = 0; /* Reset partial walks. */
 		ret = walk_page_range(mm, walk_start, p.arg.end,
 				      &pagemap_scan_ops, &p);
 
