@@ -1883,7 +1883,9 @@ static s32 cake_enqueue(struct sk_buff *skb, struct Qdisc *sch,
 			if (ktime_after(now,
 					ktime_add_ms(q->last_reconfig_time,
 						     250))) {
-				q->rate_bps = (q->avg_peak_bandwidth * 15) >> 4;
+				WRITE_ONCE(q->rate_bps,
+					   (q->avg_peak_bandwidth * 15) >> 4);
+				q->last_reconfig_time = now;
 				cake_reconfigure(sch);
 			}
 		}
@@ -2525,6 +2527,7 @@ static int cake_config_diffserv3(struct Qdisc *sch)
 static void cake_reconfigure(struct Qdisc *sch)
 {
 	struct cake_sched_data *q = qdisc_priv(sch);
+	u32 backlog, qlen;
 	int c, ft;
 
 	switch (q->tin_mode) {
@@ -2550,10 +2553,18 @@ static void cake_reconfigure(struct Qdisc *sch)
 		break;
 	}
 
+	backlog = sch->qstats.backlog;
+	qlen = sch->q.qlen;
+
 	for (c = q->tin_cnt; c < CAKE_MAX_TINS; c++) {
 		cake_clear_tin(sch, c);
 		q->tins[c].cparams.mtu_time = q->tins[ft].cparams.mtu_time;
 	}
+
+	backlog -= sch->qstats.backlog;
+	qlen -= sch->q.qlen;
+	if (qlen)
+		qdisc_tree_reduce_backlog(sch, qlen, backlog);
 
 	q->rate_ns   = q->tins[ft].tin_rate_ns;
 	q->rate_shft = q->tins[ft].tin_rate_shft;
