@@ -181,10 +181,22 @@ CONFIG_NETFILTER_XT_MATCH_CGROUP=y
 # StrelitziaApus-scheduling：内建线程亲和性调度器
 CONFIG_STRELITZIA_SCHEDULING=y
 
-# ===== NTFS3：读写 Windows 磁盘（绕过 FUSE / ntfs-3g）=====
-# 主线自带的 Paragon 实现，m 形式编成独立模块，内核 Image 不变
-# 现代 fs/ntfs 驱动（取自 ACK android15-6.6，46 文件版）
-CONFIG_NTFS_FS=m
-CONFIG_NTFS3_FS=m
+# ===== NTFS3, NFS client, CAKE: built in =====
+# The zip ships no modules. Do not build in CIFS, NETFS_SUPPORT, DNS_RESOLVER or
+# NLS_UCS2_UTILS: Xiaomi loads these as modules (SMB works with their cifs.ko),
+# and a built-in copy keeps the module from loading.
+# CONFIG_NTFS_FS is not set
+CONFIG_NTFS3_FS=y
 CONFIG_NTFS3_LZX_XPRESS=y
 CONFIG_NTFS3_FS_POSIX_ACL=y
+CONFIG_NFS_FS=y
+# CONFIG_NFS_V2 is not set
+CONFIG_NFS_V3=y
+CONFIG_NFS_V4=y
+CONFIG_NFS_V4_1=y
+CONFIG_NFS_V4_2=y
+CONFIG_NFS_USE_LEGACY_DNS=y
+# CONFIG_NFS_DISABLE_UDP_SUPPORT is not set
+# CONFIG_NFS_DEBUG is not set
+# CONFIG_SUNRPC_DEBUG is not set
+CONFIG_NET_SCH_CAKE=y
