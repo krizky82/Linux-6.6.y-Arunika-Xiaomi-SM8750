@@ -250,6 +250,32 @@ static int futex_parse_waitv(struct futex_vector *futexv,
 	return 0;
 }
 
+/* Get the absolute timeout of a futex2 syscall, which name their clock */
+static int futex2_get_timeout(struct __kernel_timespec __user *timeout,
+			      clockid_t clockid, unsigned int *flags,
+			      ktime_t *time)
+{
+	int flag_init = 0;
+	struct timespec64 ts;
+
+	if (clockid == CLOCK_REALTIME) {
+		*flags |= FLAGS_CLOCKRT;
+		flag_init = FUTEX_CLOCK_REALTIME;
+	}
+
+	if (clockid != CLOCK_REALTIME && clockid != CLOCK_MONOTONIC)
+		return -EINVAL;
+
+	if (get_timespec64(&ts, timeout))
+		return -EFAULT;
+
+	/*
+	 * Since the futex2 syscalls have no opcode, use
+	 * FUTEX_WAIT_BITSET that uses absolute timeout as well
+	 */
+	return futex_init_timeout(FUTEX_WAIT_BITSET, flag_init, &ts, time);
+}
+
 /**
  * sys_futex_waitv - Wait on a list of futexes
  * @waiters:    List of futexes to wait on
@@ -279,7 +305,6 @@ SYSCALL_DEFINE5(futex_waitv, struct futex_waitv __user *, waiters,
 {
 	struct hrtimer_sleeper to;
 	struct futex_vector *futexv;
-	struct timespec64 ts;
 	ktime_t time;
 	int ret;
 
@@ -291,24 +316,9 @@ SYSCALL_DEFINE5(futex_waitv, struct futex_waitv __user *, waiters,
 		return -EINVAL;
 
 	if (timeout) {
-		int flag_clkid = 0, flag_init = 0;
+		unsigned int flag_clkid = 0;
 
-		if (clockid == CLOCK_REALTIME) {
-			flag_clkid = FLAGS_CLOCKRT;
-			flag_init = FUTEX_CLOCK_REALTIME;
-		}
-
-		if (clockid != CLOCK_REALTIME && clockid != CLOCK_MONOTONIC)
-			return -EINVAL;
-
-		if (get_timespec64(&ts, timeout))
-			return -EFAULT;
-
-		/*
-		 * Since there's no opcode for futex_waitv, use
-		 * FUTEX_WAIT_BITSET that uses absolute timeout as well
-		 */
-		ret = futex_init_timeout(FUTEX_WAIT_BITSET, flag_init, &ts, &time);
+		ret = futex2_get_timeout(timeout, clockid, &flag_clkid, &time);
 		if (ret)
 			return ret;
 
@@ -333,6 +343,146 @@ destroy_timer:
 		destroy_hrtimer_on_stack(&to.timer);
 	}
 	return ret;
+}
+
+/*
+ * FUTEX2_ to FLAGS_. Only 32bit futexes are implemented, so there is no
+ * FLAGS_ value for the size.
+ */
+static int futex2_to_flags(unsigned int flags2)
+{
+	if (flags2 & ~(FUTEX2_SIZE_MASK | FUTEX2_PRIVATE))
+		return -EINVAL;
+
+	if ((flags2 & FUTEX2_SIZE_MASK) != FUTEX2_SIZE_U32)
+		return -EINVAL;
+
+	return (flags2 & FUTEX2_PRIVATE) ? 0 : FLAGS_SHARED;
+}
+
+/*
+ * sys_futex_wake - Wake a number of futexes
+ * @uaddr:	Address of the futex(es) to wake
+ * @mask:	bitmask
+ * @nr:		Number of the futexes to wake
+ * @flags:	FUTEX2 flags
+ *
+ * Identical to the traditional FUTEX_WAKE_BITSET op, except it is part of the
+ * futex2 family of calls.
+ */
+SYSCALL_DEFINE4(futex_wake,
+		void __user *, uaddr,
+		unsigned long, mask,
+		int, nr,
+		unsigned int, flags)
+{
+	int ret = futex2_to_flags(flags);
+
+	if (ret < 0)
+		return ret;
+
+	if (mask != (u32)mask)
+		return -EINVAL;
+
+	return futex_wake(uaddr, FLAGS_STRICT | ret, nr, mask);
+}
+
+/*
+ * sys_futex_wait - Wait on a futex
+ * @uaddr:	Address of the futex to wait on
+ * @val:	Value of @uaddr
+ * @mask:	bitmask
+ * @flags:	FUTEX2 flags
+ * @timeout:	Optional absolute timeout
+ * @clockid:	Clock to be used for the timeout, realtime or monotonic
+ *
+ * Identical to the traditional FUTEX_WAIT_BITSET op, except it is part of the
+ * futex2 familiy of calls.
+ */
+SYSCALL_DEFINE6(futex_wait,
+		void __user *, uaddr,
+		unsigned long, val,
+		unsigned long, mask,
+		unsigned int, flags,
+		struct __kernel_timespec __user *, timeout,
+		clockid_t, clockid)
+{
+	ktime_t time;
+	int ret;
+
+	ret = futex2_to_flags(flags);
+	if (ret < 0)
+		return ret;
+	flags = ret;
+
+	if (val != (u32)val || mask != (u32)mask)
+		return -EINVAL;
+
+	if (timeout) {
+		ret = futex2_get_timeout(timeout, clockid, &flags, &time);
+		if (ret)
+			return ret;
+	}
+
+	ret = futex_wait(uaddr, flags, val, timeout ? &time : NULL, mask);
+
+	/* The timeout is absolute, so the syscall can just run again. */
+	if (ret == -ERESTART_RESTARTBLOCK)
+		ret = -ERESTARTSYS;
+
+	return ret;
+}
+
+/*
+ * sys_futex_requeue - Requeue a waiter from one futex to another
+ * @waiters:	array describing the source and destination futex
+ * @flags:	unused
+ * @nr_wake:	number of futexes to wake
+ * @nr_requeue:	number of futexes to requeue
+ *
+ * Identical to the traditional FUTEX_CMP_REQUEUE op, except it is part of the
+ * futex2 family of calls.
+ */
+SYSCALL_DEFINE4(futex_requeue,
+		struct futex_waitv __user *, waiters,
+		unsigned int, flags,
+		int, nr_wake,
+		int, nr_requeue)
+{
+	struct futex_waitv w[2];
+	u32 cmpval;
+	int i, ret;
+
+	if (flags)
+		return -EINVAL;
+
+	if (!waiters)
+		return -EINVAL;
+
+	if (copy_from_user(w, waiters, sizeof(w)))
+		return -EFAULT;
+
+	for (i = 0; i < 2; i++) {
+		if (w[i].__reserved)
+			return -EINVAL;
+
+		ret = futex2_to_flags(w[i].flags);
+		if (ret < 0)
+			return ret;
+
+		if (w[i].val != (u32)w[i].val)
+			return -EINVAL;
+	}
+
+	/* For now both futexes must have the same flags, as in sys_futex(). */
+	if (w[0].flags != w[1].flags)
+		return -EINVAL;
+
+	cmpval = w[0].val;
+
+	return futex_requeue(u64_to_user_ptr(w[0].uaddr), ret,
+			     u64_to_user_ptr(w[1].uaddr),
+			     nr_wake, nr_requeue, &cmpval, 0);
 }
 
 #ifdef CONFIG_COMPAT

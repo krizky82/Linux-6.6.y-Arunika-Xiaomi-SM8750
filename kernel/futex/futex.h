@@ -27,6 +27,11 @@
 #endif
 #define FLAGS_CLOCKRT		0x02
 #define FLAGS_HAS_TIMEOUT	0x04
+/*
+ * Arunika: the values above are passed to vendor hooks, so they are not
+ * renumbered as upstream did for futex2. FLAGS_STRICT has its upstream value.
+ */
+#define FLAGS_STRICT		0x0100
 
 #ifdef CONFIG_FAIL_FUTEX
 extern bool should_fail_futex(bool fshared);
