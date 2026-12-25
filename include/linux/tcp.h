@@ -153,8 +153,8 @@ struct tcp_request_sock {
 	u64				snt_synack; /* first SYNACK sent time */
 	bool				tfo_listener;
 	bool				is_mptcp;
-#if IS_ENABLED(CONFIG_MPTCP)
-	bool				drop_req;
+#if IS_ENABLED(CONFIG_MPTCP) && !defined(__GENKSYMS__)
+	bool				drop_req; /* Arunika: in a hole */
 #endif
 	u32				txhash;
 	u32				rcv_isn;
@@ -245,6 +245,9 @@ struct tcp_sock {
 	u32	window_clamp;	/* Maximal window to advertise		*/
 	u32	rcv_ssthresh;	/* Current window clamp			*/
 	u8	scaling_ratio;	/* see tcp_win_from_space() */
+#if IS_ENABLED(CONFIG_MPTCP) && !defined(__GENKSYMS__)
+	bool	is_mptcp;	/* Arunika: in a hole, the layout is frozen */
+#endif
 	/* Information of the most recently (s)acked skb */
 	struct tcp_rack {
 		u64 mstamp; /* (Re)sent time of the skb */
@@ -433,9 +436,6 @@ struct tcp_sock {
 	u32	mtu_info; /* We received an ICMP_FRAG_NEEDED / ICMPV6_PKT_TOOBIG
 			   * while socket was owned by user.
 			   */
-#if IS_ENABLED(CONFIG_MPTCP)
-	bool	is_mptcp;
-#endif
 #if IS_ENABLED(CONFIG_SMC)
 	bool	(*smc_hs_congested)(const struct sock *sk);
 	bool	syn_smc;	/* SYN includes SMC */

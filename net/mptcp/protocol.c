@@ -3002,7 +3002,7 @@ static int mptcp_init_sock(struct sock *sk)
 	if (!mptcp_is_enabled(net))
 		return -ENOPROTOOPT;
 
-	if (unlikely(!net->mib.mptcp_statistics) && !mptcp_mib_alloc(net))
+	if (unlikely(!*mptcp_mib_slot(net)) && !mptcp_mib_alloc(net))
 		return -ENOMEM;
 
 	rcu_read_lock();
@@ -3879,11 +3879,12 @@ static void mptcp_shutdown(struct sock *sk, int how)
 		__mptcp_wr_shutdown(sk);
 }
 
-static int mptcp_forward_alloc_get(const struct sock *sk)
+int mptcp_forward_alloc_get(const struct sock *sk)
 {
 	return READ_ONCE(sk->sk_forward_alloc) +
 	       READ_ONCE(mptcp_sk(sk)->rmem_fwd_alloc);
 }
+EXPORT_SYMBOL_GPL(mptcp_forward_alloc_get);
 
 static int mptcp_ioctl_outq(const struct mptcp_sock *msk, u64 v)
 {
@@ -4052,7 +4053,6 @@ static struct proto mptcp_prot = {
 	.hash		= mptcp_hash,
 	.unhash		= mptcp_unhash,
 	.get_port	= mptcp_get_port,
-	.forward_alloc_get	= mptcp_forward_alloc_get,
 	.sockets_allocated	= &mptcp_sockets_allocated,
 	.orphan_count		= &tcp_orphan_count,
 

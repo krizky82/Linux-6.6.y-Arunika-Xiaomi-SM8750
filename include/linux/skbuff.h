@@ -4857,7 +4857,7 @@ enum skb_ext_id {
 #if IS_ENABLED(CONFIG_NET_TC_SKB_EXT)
 	TC_SKB_EXT,
 #endif
-#if IS_ENABLED(CONFIG_MPTCP)
+#if IS_ENABLED(CONFIG_MPTCP) && !IS_ENABLED(CONFIG_ANDROID_MPTCP_KMI_EXT)
 	SKB_EXT_MPTCP,
 #endif
 #if IS_ENABLED(CONFIG_MCTP_FLOWS)
@@ -4884,6 +4884,13 @@ static_assert(SKB_EXT_SCTP_CSUM < 8,
 	IS_ENABLED(CONFIG_ANDROID_SCTP_KMI_EXT)
 static_assert(SKB_EXT_SCTP_CSUM != SKB_EXT_BRIDGE_NF,
 		"Android SCTP and bridge KMI extensions overlap");
+#endif
+
+#if IS_ENABLED(CONFIG_ANDROID_MPTCP_KMI_EXT)
+/* Bit 5 is private to the frozen arm64 GKI skb extension profile. */
+#define SKB_EXT_MPTCP		((enum skb_ext_id)5)
+/* Its data has a fixed place too, right behind that of bridge netfilter. */
+#define SKB_EXT_MPTCP_DATA_OFF	ALIGN(sizeof(struct nf_bridge_info), 8)
 #endif
 
 /**
@@ -4971,6 +4978,10 @@ static inline void *skb_ext_find(const struct sk_buff *skb, enum skb_ext_id id)
 #if IS_ENABLED(CONFIG_ANDROID_SCTP_KMI_EXT)
 		if (id == SKB_EXT_SCTP_CSUM)
 			return ext->data;
+#endif
+#if IS_ENABLED(CONFIG_ANDROID_MPTCP_KMI_EXT)
+		if (id == SKB_EXT_MPTCP)
+			return ext->data + SKB_EXT_MPTCP_DATA_OFF;
 #endif
 		return (void *)ext + (ext->offset[id] << 3);
 	}

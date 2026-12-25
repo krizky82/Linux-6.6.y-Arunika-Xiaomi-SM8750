@@ -13,6 +13,17 @@ config MPTCP
 
 if MPTCP
 
+config ANDROID_MPTCP_KMI_EXT
+	def_bool y
+	depends on ANDROID_KABI_RESERVE
+	depends on ARM64 && !CPU_BIG_ENDIAN
+	depends on BRIDGE_NETFILTER = y && XFRM = y
+	depends on NET_TC_SKB_EXT = n && MCTP_FLOWS = n
+	help
+	  Keep the MPTCP skb extension in a private slot, behind the one of
+	  bridge netfilter, without changing the frozen Android GKI
+	  skb_ext_id enum or struct skb_ext.
+
 config INET_MPTCP_DIAG
 	depends on INET_DIAG
 	def_tristate INET_DIAG

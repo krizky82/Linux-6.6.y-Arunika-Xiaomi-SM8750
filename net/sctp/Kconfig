@@ -44,7 +44,8 @@ config ANDROID_SCTP_KMI_EXT
 	depends on ANDROID_KABI_RESERVE
 	depends on ARM64 && !CPU_BIG_ENDIAN
 	depends on ANDROID_BRIDGE_NETFILTER_KMI_EXT
-	depends on NET_TC_SKB_EXT = n && MPTCP = n && MCTP_FLOWS = n
+	depends on NET_TC_SKB_EXT = n && MCTP_FLOWS = n
+	depends on MPTCP = n || ANDROID_MPTCP_KMI_EXT
 	help
 	  Keep SCTP's per-network-namespace state out of the frozen Android GKI
 	  struct net and store its CRC32c offload marker in a private skb extension

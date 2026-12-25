@@ -33,11 +33,30 @@ struct mptcp_pernet {
 	u8 allow_join_initial_addr_port;
 	u8 pm_type;
 	char scheduler[MPTCP_SCHED_NAME_MAX];
+	struct mptcp_mib __percpu *mib;
 };
 
 static struct mptcp_pernet *mptcp_get_pernet(const struct net *net)
 {
 	return net_generic(net, mptcp_pernet_id);
+}
+
+struct mptcp_mib __percpu **mptcp_mib_slot(const struct net *net)
+{
+	return &mptcp_get_pernet(net)->mib;
+}
+
+/*
+ * Called when the IPv4 counters of @net go, which is after all sockets are
+ * gone and before any pernet data is freed. There is no pernet data yet if
+ * setting up @net failed early.
+ */
+void mptcp_mib_free(struct net *net)
+{
+	struct mptcp_pernet *pernet = mptcp_get_pernet(net);
+
+	if (pernet)
+		free_percpu(pernet->mib);
 }
 
 int mptcp_is_enabled(const struct net *net)

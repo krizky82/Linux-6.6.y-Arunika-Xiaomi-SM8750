@@ -1344,10 +1344,6 @@ struct proto {
 	unsigned int		inuse_idx;
 #endif
 
-#if IS_ENABLED(CONFIG_MPTCP)
-	int			(*forward_alloc_get)(const struct sock *sk);
-#endif
-
 	bool			(*stream_memory_free)(const struct sock *sk, int wake);
 	bool			(*sock_is_readable)(struct sock *sk);
 	/* Memory pressure */
@@ -1408,11 +1404,17 @@ int sock_load_diag_module(int family, int protocol);
 
 INDIRECT_CALLABLE_DECLARE(bool tcp_stream_memory_free(const struct sock *sk, int wake));
 
+#if IS_ENABLED(CONFIG_MPTCP)
+int mptcp_forward_alloc_get(const struct sock *sk);
+#endif
+
 static inline int sk_forward_alloc_get(const struct sock *sk)
 {
 #if IS_ENABLED(CONFIG_MPTCP)
-	if (sk->sk_prot->forward_alloc_get)
-		return sk->sk_prot->forward_alloc_get(sk);
+	/* Arunika: not a struct proto member, that one is frozen */
+	if (sk->sk_protocol == IPPROTO_MPTCP &&
+	    (sk->sk_family == AF_INET || sk->sk_family == AF_INET6))
+		return mptcp_forward_alloc_get(sk);
 #endif
 	return READ_ONCE(sk->sk_forward_alloc);
 }

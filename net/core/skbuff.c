@@ -4870,7 +4870,7 @@ static const u8 skb_ext_type_len[] = {
 #if IS_ENABLED(CONFIG_NET_TC_SKB_EXT)
 	[TC_SKB_EXT] = SKB_EXT_CHUNKSIZEOF(struct tc_skb_ext),
 #endif
-#if IS_ENABLED(CONFIG_MPTCP)
+#if IS_ENABLED(CONFIG_MPTCP) && !IS_ENABLED(CONFIG_ANDROID_MPTCP_KMI_EXT)
 	[SKB_EXT_MPTCP] = SKB_EXT_CHUNKSIZEOF(struct mptcp_ext),
 #endif
 #if IS_ENABLED(CONFIG_MCTP_FLOWS)
@@ -4887,6 +4887,9 @@ static __always_inline unsigned int skb_ext_total_length(void)
 #if IS_ENABLED(CONFIG_ANDROID_BRIDGE_NETFILTER_KMI_EXT)
 	l += SKB_EXT_CHUNKSIZEOF(struct nf_bridge_info);
 #endif
+#if IS_ENABLED(CONFIG_ANDROID_MPTCP_KMI_EXT)
+	l += SKB_EXT_CHUNKSIZEOF(struct mptcp_ext);
+#endif
 	for (i = 0; i < ARRAY_SIZE(skb_ext_type_len); i++)
 		l += skb_ext_type_len[i];
 
@@ -4900,6 +4903,15 @@ static void skb_extensions_init(void)
 	IS_ENABLED(CONFIG_ANDROID_SCTP_KMI_EXT)
 	BUILD_BUG_ON(SKB_EXT_SEC_PATH != 0);
 	BUILD_BUG_ON(SKB_EXT_NUM != 1);
+#endif
+#if IS_ENABLED(CONFIG_ANDROID_MPTCP_KMI_EXT)
+	/* the data of all private slots ends where native extensions start */
+	BUILD_BUG_ON(offsetof(struct skb_ext, data) + SKB_EXT_MPTCP_DATA_OFF !=
+		     (SKB_EXT_CHUNKSIZEOF(struct skb_ext) +
+		      SKB_EXT_CHUNKSIZEOF(struct nf_bridge_info)) *
+		     SKB_EXT_ALIGN_VALUE);
+	BUILD_BUG_ON(SKB_EXT_MPTCP == SKB_EXT_SCTP_CSUM ||
+		     SKB_EXT_MPTCP == SKB_EXT_BRIDGE_NF);
 #endif
 #if !IS_ENABLED(CONFIG_KCOV_INSTRUMENT_ALL)
 	BUILD_BUG_ON(skb_ext_total_length() > 255);
@@ -6810,7 +6822,21 @@ static __always_inline bool skb_ext_kmi_private(enum skb_ext_id id)
 	if (id == SKB_EXT_SCTP_CSUM)
 		return true;
 #endif
+#if IS_ENABLED(CONFIG_ANDROID_MPTCP_KMI_EXT)
+	if (id == SKB_EXT_MPTCP)
+		return true;
+#endif
 	return false;
+}
+
+static __always_inline void *skb_ext_private_ptr(struct skb_ext *ext,
+						 enum skb_ext_id id)
+{
+#if IS_ENABLED(CONFIG_ANDROID_MPTCP_KMI_EXT)
+	if (id == SKB_EXT_MPTCP)
+		return ext->data + SKB_EXT_MPTCP_DATA_OFF;
+#endif
+	return ext->data;
 }
 
 static __always_inline unsigned int skb_ext_private_first_chunks(void)
@@ -6820,6 +6846,9 @@ static __always_inline unsigned int skb_ext_private_first_chunks(void)
 #if IS_ENABLED(CONFIG_ANDROID_BRIDGE_NETFILTER_KMI_EXT)
 	chunks +=
 		SKB_EXT_CHUNKSIZEOF(struct nf_bridge_info);
+#endif
+#if IS_ENABLED(CONFIG_ANDROID_MPTCP_KMI_EXT)
+	chunks += SKB_EXT_CHUNKSIZEOF(struct mptcp_ext);
 #endif
 	return chunks;
 }
@@ -7008,7 +7037,7 @@ void *__skb_ext_set(struct sk_buff *skb, enum skb_ext_id id,
 		ext->chunks = skb_ext_private_first_chunks();
 		skb->extensions = ext;
 		skb->active_extensions = 1 << id;
-		return ext->data;
+		return skb_ext_private_ptr(ext, id);
 	}
 
 	newoff = skb_ext_private_first_chunks();
@@ -7065,7 +7094,7 @@ set_private_active:
 		skb->slow_gro = 1;
 		skb->extensions = new;
 		skb->active_extensions |= 1 << id;
-		return new->data;
+		return skb_ext_private_ptr(new, id);
 	}
 #endif
 

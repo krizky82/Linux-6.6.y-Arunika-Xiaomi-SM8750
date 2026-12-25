@@ -119,6 +119,7 @@ struct mptcp_sched_ops {
 
 #ifdef CONFIG_MPTCP
 void mptcp_init(void);
+void mptcp_mib_free(struct net *net);
 
 static inline bool sk_is_mptcp(const struct sock *sk)
 {

@@ -79,33 +79,44 @@ struct mptcp_mib {
 	unsigned long mibs[LINUX_MIB_MPTCP_MAX];
 };
 
+/* Arunika: kept with the other MPTCP pernet data, struct net is frozen */
+struct mptcp_mib __percpu **mptcp_mib_slot(const struct net *net);
+
 static inline void MPTCP_ADD_STATS(struct net *net,
 				   enum linux_mptcp_mib_field field,
 				   int val)
 {
-	if (likely(net->mib.mptcp_statistics))
-		SNMP_ADD_STATS(net->mib.mptcp_statistics, field, val);
+	struct mptcp_mib __percpu *mib = *mptcp_mib_slot(net);
+
+	if (likely(mib))
+		SNMP_ADD_STATS(mib, field, val);
 }
 
 static inline void MPTCP_INC_STATS(struct net *net,
 				   enum linux_mptcp_mib_field field)
 {
-	if (likely(net->mib.mptcp_statistics))
-		SNMP_INC_STATS(net->mib.mptcp_statistics, field);
+	struct mptcp_mib __percpu *mib = *mptcp_mib_slot(net);
+
+	if (likely(mib))
+		SNMP_INC_STATS(mib, field);
 }
 
 static inline void __MPTCP_INC_STATS(struct net *net,
 				     enum linux_mptcp_mib_field field)
 {
-	if (likely(net->mib.mptcp_statistics))
-		__SNMP_INC_STATS(net->mib.mptcp_statistics, field);
+	struct mptcp_mib __percpu *mib = *mptcp_mib_slot(net);
+
+	if (likely(mib))
+		__SNMP_INC_STATS(mib, field);
 }
 
 static inline void MPTCP_DEC_STATS(struct net *net,
 				   enum linux_mptcp_mib_field field)
 {
-	if (likely(net->mib.mptcp_statistics))
-		SNMP_DEC_STATS(net->mib.mptcp_statistics, field);
+	struct mptcp_mib __percpu *mib = *mptcp_mib_slot(net);
+
+	if (likely(mib))
+		SNMP_DEC_STATS(mib, field);
 }
 
 bool mptcp_mib_alloc(struct net *net);

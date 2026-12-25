@@ -87,7 +87,7 @@ bool mptcp_mib_alloc(struct net *net)
 	if (!mib)
 		return false;
 
-	if (cmpxchg(&net->mib.mptcp_statistics, NULL, mib))
+	if (cmpxchg(mptcp_mib_slot(net), NULL, mib))
 		free_percpu(mib);
 
 	return true;
@@ -97,6 +97,7 @@ void mptcp_seq_show(struct seq_file *seq)
 {
 	unsigned long sum[ARRAY_SIZE(mptcp_snmp_list) - 1];
 	struct net *net = seq->private;
+	struct mptcp_mib __percpu *mib = *mptcp_mib_slot(net);
 	int i;
 
 	seq_puts(seq, "MPTcpExt:");
@@ -106,9 +107,9 @@ void mptcp_seq_show(struct seq_file *seq)
 	seq_puts(seq, "\nMPTcpExt:");
 
 	memset(sum, 0, sizeof(sum));
-	if (net->mib.mptcp_statistics)
+	if (mib)
 		snmp_get_cpu_field_batch(sum, mptcp_snmp_list,
-					 net->mib.mptcp_statistics);
+					 mib);
 
 	for (i = 0; mptcp_snmp_list[i].name; i++)
 		seq_printf(seq, " %lu", sum[i]);

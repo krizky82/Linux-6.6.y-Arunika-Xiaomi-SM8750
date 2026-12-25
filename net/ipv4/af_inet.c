@@ -1844,7 +1844,7 @@ static __net_exit void ipv4_mib_exit_net(struct net *net)
 	free_percpu(net->mib.tcp_statistics);
 #ifdef CONFIG_MPTCP
 	/* allocated on demand, see mptcp_init_sock() */
-	free_percpu(net->mib.mptcp_statistics);
+	mptcp_mib_free(net);
 #endif
 }
 
