@@ -427,8 +427,10 @@ SYSCALL_DEFINE6(futex_wait,
 	ret = futex_wait(uaddr, flags, val, timeout ? &time : NULL, mask);
 
 	/* The timeout is absolute, so the syscall can just run again. */
-	if (ret == -ERESTART_RESTARTBLOCK)
+	if (ret == -ERESTART_RESTARTBLOCK) {
+		current->restart_block.fn = do_no_restart_syscall;
 		ret = -ERESTARTSYS;
+	}
 
 	return ret;
 }
