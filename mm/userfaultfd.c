@@ -172,6 +172,7 @@ int mfill_atomic_install_pte(pmd_t *dst_pmd,
 	bool vm_shared = dst_vma->vm_flags & VM_SHARED;
 	bool page_in_cache = page_mapping(page);
 	spinlock_t *ptl;
+	pte_t ptent;
 	struct folio *folio;
 
 	_dst_pte = mk_pte(page, dst_vma->vm_page_prot);
@@ -197,9 +198,10 @@ int mfill_atomic_install_pte(pmd_t *dst_pmd,
 	/*
 	 * We allow to overwrite a pte marker: consider when both MISSING|WP
 	 * registered, we firstly wr-protect a none pte which has no page cache
-	 * page backing it, then access the page.
+	 * page backing it, then access the page. A guard marker must stay.
 	 */
-	if (!pte_none_mostly(ptep_get(dst_pte)))
+	ptent = ptep_get(dst_pte);
+	if (!pte_none_mostly(ptent) || is_guard_pte(ptent))
 		goto out_unlock;
 
 	folio = page_folio(page);

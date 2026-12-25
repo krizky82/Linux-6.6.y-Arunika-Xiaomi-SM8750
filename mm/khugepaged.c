@@ -1269,6 +1269,11 @@ static int hpage_collapse_scan_pmd(struct mm_struct *mm,
 	     _pte++, _address += PAGE_SIZE) {
 		pte_t pteval = ptep_get(_pte);
 		if (is_swap_pte(pteval)) {
+			/* swapping it in would fail, after all the work */
+			if (is_guard_pte(pteval)) {
+				result = SCAN_PTE_NON_PRESENT;
+				goto out_unmap;
+			}
 			++unmapped;
 			if (!cc->is_khugepaged ||
 			    unmapped <= khugepaged_max_ptes_swap) {

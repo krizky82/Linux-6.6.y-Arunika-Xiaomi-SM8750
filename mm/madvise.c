@@ -2046,6 +2046,9 @@ SYSCALL_DEFINE5(process_madvise, int, pidfd, const struct iovec __user *, vec,
 				ret = -EINTR;
 				break;
 			}
+			/* or the check after the vendor hook gives up */
+			ret = 0;
+			cond_resched();
 			continue;
 		}
 		if (ret < 0)

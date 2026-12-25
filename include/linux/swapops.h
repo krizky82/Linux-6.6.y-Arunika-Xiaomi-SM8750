@@ -501,6 +501,11 @@ static inline int pte_none_mostly(pte_t pte)
 	return pte_none(pte) || is_pte_marker(pte);
 }
 
+static inline bool is_guard_pte(pte_t pte)
+{
+	return is_swap_pte(pte) && is_guard_swp_entry(pte_to_swp_entry(pte));
+}
+
 static inline struct page *pfn_swap_entry_to_page(swp_entry_t entry)
 {
 	struct page *p = pfn_to_page(swp_offset_pfn(entry));
