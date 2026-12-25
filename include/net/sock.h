@@ -1412,7 +1412,8 @@ static inline int sk_forward_alloc_get(const struct sock *sk)
 {
 #if IS_ENABLED(CONFIG_MPTCP)
 	/* Arunika: not a struct proto member, that one is frozen */
-	if (sk->sk_protocol == IPPROTO_MPTCP &&
+	/* raw sockets can have this protocol too, they are no mptcp_sock */
+	if (sk->sk_protocol == IPPROTO_MPTCP && sk->sk_type == SOCK_STREAM &&
 	    (sk->sk_family == AF_INET || sk->sk_family == AF_INET6))
 		return mptcp_forward_alloc_get(sk);
 #endif
