@@ -273,12 +273,12 @@ struct pid *alloc_pid(struct pid_namespace *ns, pid_t *set_tid,
 	INIT_HLIST_HEAD(&pid->inodes);
 	pid_ext(pid)->stashed = NULL;
 
-	upid = pid->numbers + ns->level;
 	spin_lock_irq(&pidmap_lock);
-	if (!(ns->pid_allocated & PIDNS_ADDING))
-		goto out_unlock;
+	for (upid = pid->numbers + ns->level; upid >= pid->numbers; --upid)
+		if (!(upid->ns->pid_allocated & PIDNS_ADDING))
+			goto out_unlock;
 	pid_ext(pid)->ino = ++pidfs_ino;
-	for ( ; upid >= pid->numbers; --upid) {
+	for (upid = pid->numbers + ns->level; upid >= pid->numbers; --upid) {
 		/* Make the PID visible to find_pid_ns. */
 		idr_replace(&upid->ns->idr, pid, upid->nr);
 		upid->ns->pid_allocated++;
@@ -578,6 +578,12 @@ struct task_struct *pidfd_get_task(int pidfd, unsigned int *flags)
 	if (IS_ERR(pid))
 		return ERR_CAST(pid);
 
+	/* The task must be visible in the caller's pid namespace. */
+	if (!pid_vnr(pid)) {
+		put_pid(pid);
+		return ERR_PTR(-EREMOTE);
+	}
+
 	task = get_pid_task(pid, PIDTYPE_TGID);
 	put_pid(pid);
 	if (!task)
@@ -698,6 +704,13 @@ static int pidfd_getfd(struct pid *pid, int fd)
 	struct task_struct *task;
 	struct file *file;
 	int ret;
+
+	/*
+	 * Require the target to be visible in the caller's pid namespace,
+	 * like the pidfs ioctls that grant access to its resources.
+	 */
+	if (!pid_vnr(pid))
+		return -EREMOTE;
 
 	task = get_pid_task(pid, PIDTYPE_PID);
 	if (!task)
