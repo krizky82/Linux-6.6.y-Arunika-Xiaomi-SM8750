@@ -100,6 +100,12 @@ struct mount {
 
 #define MNT_NS_INTERNAL ERR_PTR(-EINVAL) /* distinct from any mnt_namespace */
 
+#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
+u64 mnt_visible_id_unique(struct vfsmount *vfsmnt);
+#else
+#define mnt_visible_id_unique(vfsmnt) (real_mount(vfsmnt)->mnt_id_unique)
+#endif
+
 static inline struct mount *real_mount(struct vfsmount *mnt)
 {
 	return container_of(mnt, struct mount, mnt);

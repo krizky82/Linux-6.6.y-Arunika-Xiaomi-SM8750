@@ -12,6 +12,7 @@
 #include <linux/export.h>
 #include <linux/capability.h>
 #include <linux/mnt_namespace.h>
+#include <linux/pid_namespace.h>
 #include <linux/user_namespace.h>
 #include <linux/namei.h>
 #include <linux/security.h>
@@ -376,6 +377,12 @@ int mnt_get_count(struct mount *mnt)
 }
 
 #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
+/*
+ * Arunika: unique ids of hidden mounts come from a range of their own, or the
+ * gaps they leave between the ids of the other mounts would show them.
+ */
+static atomic64_t sus_mnt_id_ctr = ATOMIC64_INIT(1ULL << 62);
+
 /* A copy of alloc_vfsmnt() but allocates the fake mnt_id for mounts
  * that are unshared by ksu process
  */
@@ -385,7 +392,8 @@ static struct mount *susfs_alloc_unshare_ksu_vfsmnt(const char *name, int old_mn
 
 	if (mnt) {
 		mnt->mnt_id = old_mnt_id;
-		mnt->mnt_id_unique = atomic64_inc_return(&mnt_id_ctr);
+		mnt->mnt_id_unique = atomic64_inc_return(old_mnt_id >= DEFAULT_KSU_MNT_ID ?
+							 &sus_mnt_id_ctr : &mnt_id_ctr);
 
 		if (name) {
 			mnt->mnt_devname = kstrdup_const(name,
@@ -443,7 +451,7 @@ static struct mount *susfs_alloc_non_unshare_ksu_vfsmnt(const char *name)
 			goto out_free_cache;
 
 		mnt->mnt_id = res;
-		mnt->mnt_id_unique = atomic64_inc_return(&mnt_id_ctr);
+		mnt->mnt_id_unique = atomic64_inc_return(&sus_mnt_id_ctr);
 
 		if (name) {
 			mnt->mnt_devname = kstrdup_const(name,
@@ -5292,6 +5300,40 @@ static bool is_sus_mnt(const struct mount *mnt)
 }
 #endif
 
+#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
+/* statx(): the unique id of @vfsmnt, or of the visible mount it hides on */
+u64 mnt_visible_id_unique(struct vfsmount *vfsmnt)
+{
+	struct mount *mnt = real_mount(vfsmnt);
+	u64 id;
+
+	if (!is_sus_mnt(mnt) || !hiding_sus_mnts())
+		return mnt->mnt_id_unique;
+
+	lock_mount_hash();
+	while (is_sus_mnt(mnt) && mnt_has_parent(mnt))
+		mnt = mnt->mnt_parent;
+	id = mnt->mnt_id_unique;
+	unlock_mount_hash();
+	return id;
+}
+#endif
+
+/*
+ * Arunika: ids are easy to guess, and root in a container has CAP_SYS_ADMIN
+ * over the host's namespaces when it shares the user namespace. Those can be
+ * looked up from the initial pid namespace only, as in mnt_ns_ioctl().
+ */
+static bool may_see_mnt_ns(struct mnt_namespace *ns)
+{
+	if (ns == current->nsproxy->mnt_ns)
+		return true;
+	if (ns->user_ns == &init_user_ns &&
+	    task_active_pid_ns(current) != &init_pid_ns)
+		return false;
+	return ns_capable_noaudit(ns->user_ns, CAP_SYS_ADMIN);
+}
+
 /* The parent of @mnt as the caller may see it */
 static struct mount *mnt_visible_parent(struct mount *mnt)
 {
@@ -5431,7 +5473,7 @@ static void statmount_propagate_from(struct kstatmount *s)
 
 	s->sm.mask |= STATMOUNT_PROPAGATE_FROM;
 	if (IS_MNT_SLAVE(m))
-		s->sm.propagate_from = get_dominating_id(m, &current->fs->root);
+		s->sm.propagate_from = get_dominating_id(m, &s->root);
 }
 
 static int statmount_mnt_root(struct kstatmount *s, struct seq_file *seq)
@@ -5667,6 +5709,10 @@ static int statmount_string(struct kstatmount *s, u64 flag)
 		return -EINVAL;
 	}
 
+	/* signal a retry */
+	if (unlikely(seq_has_overflowed(seq)))
+		return -EAGAIN;
+
 	/*
 	 * If nothing was emitted, return to avoid setting the flag
 	 * and terminating the buffer.
@@ -5677,10 +5723,6 @@ static int statmount_string(struct kstatmount *s, u64 flag)
 		return -EOVERFLOW;
 	if (kbufsize >= s->bufsize)
 		return -EOVERFLOW;
-
-	/* signal a retry */
-	if (unlikely(seq_has_overflowed(seq)))
-		return -EAGAIN;
 
 	if (ret)
 		return ret;
@@ -5859,7 +5901,7 @@ static int prepare_kstatmount(struct kstatmount *ks, struct mnt_id_req *kreq,
 	ks->seq.file = &ks->file;
 
 	if (ks->mask & STATMOUNT_STRING_REQ) {
-		if (bufsize == sizeof(ks->sm))
+		if (bufsize <= sizeof(ks->sm))
 			return -EOVERFLOW;
 
 		ks->seq.buf = kvmalloc(seq_size, GFP_KERNEL_ACCOUNT);
@@ -5938,8 +5980,7 @@ SYSCALL_DEFINE4(statmount, const struct mnt_id_req __user *, req,
 	if (!ns)
 		return -ENOENT;
 
-	if (kreq.mnt_ns_id && (ns != current->nsproxy->mnt_ns) &&
-	    !ns_capable_noaudit(ns->user_ns, CAP_SYS_ADMIN))
+	if (kreq.mnt_ns_id && !may_see_mnt_ns(ns))
 		return -ENOENT;
 
 	ks = kmalloc(sizeof(*ks), GFP_KERNEL_ACCOUNT);
@@ -6008,6 +6049,8 @@ static ssize_t do_listmount(struct mnt_namespace *ns, u64 mnt_parent_id,
 	} else {
 		if (reverse)
 			first = mnt_find_id_at_reverse(ns, last_mnt_id - 1);
+		else if (last_mnt_id == U64_MAX)
+			first = NULL; /* nothing comes after the largest id */
 		else
 			first = mnt_find_id_at(ns, last_mnt_id + 1);
 	}
@@ -6072,8 +6115,7 @@ SYSCALL_DEFINE4(listmount, const struct mnt_id_req __user *, req,
 	if (!ns)
 		return -ENOENT;
 
-	if (kreq.mnt_ns_id && (ns != current->nsproxy->mnt_ns) &&
-	    !ns_capable_noaudit(ns->user_ns, CAP_SYS_ADMIN))
+	if (kreq.mnt_ns_id && !may_see_mnt_ns(ns))
 		return -ENOENT;
 
 	scoped_guard(rwsem_read, &namespace_sem)

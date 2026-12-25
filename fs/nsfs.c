@@ -263,7 +263,8 @@ static long mnt_ns_ioctl(struct ns_common *ns, unsigned int ioctl,
 	 * when it shares the user namespace, so also ask for the initial pid
 	 * namespace, or it could step to the host's mounts from its own.
 	 */
-	if (task_active_pid_ns(current) != &init_pid_ns)
+	if (task_active_pid_ns(current) != &init_pid_ns ||
+	    !ns_capable_noaudit(init_pid_ns.user_ns, CAP_SYS_ADMIN))
 		return -EPERM;
 
 	mnt_ns = __lookup_next_mnt_ns(to_mnt_ns(ns),

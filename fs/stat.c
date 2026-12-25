@@ -330,11 +330,17 @@ retry:
 #ifdef CONFIG_KSU_SUSFS_SUS_KSTAT
 	if (stat->result_mask & (STATX_SUS_KSTAT_FUSE | STATX_SUS_KSTAT)) {
 		stat->result_mask &= ~(STATX_SUS_KSTAT_FUSE | STATX_SUS_KSTAT);
+		/* Arunika: a missing unique id would give the file away */
+		if (request_mask & STATX_MNT_ID_UNIQUE)
+			goto mnt_id_unique;
 		goto bypass_orig_flow;
 	}
 #endif // #ifdef CONFIG_KSU_SUSFS_SUS_KSTAT
 	if (request_mask & STATX_MNT_ID_UNIQUE) {
-		stat->mnt_id = real_mount(path.mnt)->mnt_id_unique;
+#ifdef CONFIG_KSU_SUSFS_SUS_KSTAT
+mnt_id_unique:
+#endif
+		stat->mnt_id = mnt_visible_id_unique(path.mnt);
 		stat->result_mask |= STATX_MNT_ID_UNIQUE;
 		goto mnt_id_done;
 	}
