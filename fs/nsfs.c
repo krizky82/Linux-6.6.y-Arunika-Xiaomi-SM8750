@@ -11,7 +11,10 @@
 #include <linux/user_namespace.h>
 #include <linux/nsfs.h>
 #include <linux/uaccess.h>
+#include <linux/mnt_namespace.h>
+#include <linux/pid_namespace.h>
 
+#include "mount.h"
 #include "internal.h"
 
 static struct vfsmount *nsfs_mnt;
@@ -208,6 +211,81 @@ int open_namespace(struct ns_common *ns)
 }
 EXPORT_SYMBOL_GPL(open_related_ns);
 
+static int copy_ns_info_to_user(struct mnt_namespace *mnt_ns,
+				struct mnt_ns_info __user *uinfo, size_t usize)
+{
+	/*
+	 * If userspace and the kernel have the same struct size it can just
+	 * be copied. If userspace provides an older struct, only the bits that
+	 * userspace knows about will be copied. If userspace provides a new
+	 * struct, only the bits that the kernel knows aobut will be copied and
+	 * the size value will be set to the size the kernel knows about.
+	 */
+	struct mnt_ns_info kinfo = {
+		.size		= min(usize, sizeof(kinfo)),
+		.mnt_ns_id	= mnt_ns->seq,
+		.nr_mounts	= mnt_ns_nr_mounts(mnt_ns),
+	};
+
+	/* Subtract the root mount of the mount namespace. */
+	if (kinfo.nr_mounts)
+		kinfo.nr_mounts--;
+
+	if (copy_to_user(uinfo, &kinfo, kinfo.size))
+		return -EFAULT;
+
+	return 0;
+}
+
+static long mnt_ns_ioctl(struct ns_common *ns, unsigned int ioctl,
+			 unsigned long arg)
+{
+	struct mnt_ns_info __user *uinfo = (struct mnt_ns_info __user *)arg;
+	size_t usize = _IOC_SIZE(ioctl);
+	struct mnt_namespace *mnt_ns;
+	int ret;
+
+	if (ns->ops->type != CLONE_NEWNS)
+		return -EINVAL;
+
+	if (usize < MNT_NS_INFO_SIZE_VER0)
+		return -EINVAL;
+
+	if (_IOC_NR(ioctl) == _IOC_NR(NS_MNT_GET_INFO)) {
+		if (!uinfo)
+			return -EINVAL;
+		return copy_ns_info_to_user(to_mnt_ns(ns), uinfo, usize);
+	}
+
+	/*
+	 * Arunika: these two hand out namespaces the caller holds no reference
+	 * to. Root in a container has CAP_SYS_ADMIN over the host's namespaces
+	 * when it shares the user namespace, so also ask for the initial pid
+	 * namespace, or it could step to the host's mounts from its own.
+	 */
+	if (task_active_pid_ns(current) != &init_pid_ns)
+		return -EPERM;
+
+	mnt_ns = __lookup_next_mnt_ns(to_mnt_ns(ns),
+				      _IOC_NR(ioctl) == _IOC_NR(NS_MNT_GET_PREV));
+	if (IS_ERR(mnt_ns))
+		return PTR_ERR(mnt_ns);
+
+	if (uinfo) {
+		/*
+		 * If @uinfo is passed return all information about the
+		 * mount namespace as well.
+		 */
+		ret = copy_ns_info_to_user(mnt_ns, uinfo, usize);
+		if (ret) {
+			put_mnt_ns(mnt_ns);
+			return ret;
+		}
+	}
+
+	return open_namespace(&mnt_ns->ns);
+}
+
 static long ns_ioctl(struct file *filp, unsigned int ioctl,
 			unsigned long arg)
 {
@@ -232,6 +310,21 @@ static long ns_ioctl(struct file *filp, unsigned int ioctl,
 		argp = (uid_t __user *) arg;
 		uid = from_kuid_munged(current_user_ns(), user_ns->owner);
 		return put_user(uid, argp);
+	case NS_GET_MNTNS_ID:
+		if (ns->ops->type != CLONE_NEWNS)
+			return -EINVAL;
+		return put_user(to_mnt_ns(ns)->seq, (__u64 __user *)arg);
+	}
+
+	/* extensible ioctls */
+	if (_IOC_TYPE(ioctl) != NSIO || _IOC_DIR(ioctl) != _IOC_READ)
+		return -ENOTTY;
+
+	switch (_IOC_NR(ioctl)) {
+	case _IOC_NR(NS_MNT_GET_INFO):
+	case _IOC_NR(NS_MNT_GET_NEXT):
+	case _IOC_NR(NS_MNT_GET_PREV):
+		return mnt_ns_ioctl(ns, ioctl, arg);
 	default:
 		return -ENOTTY;
 	}

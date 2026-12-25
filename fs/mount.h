@@ -22,6 +22,21 @@ struct mnt_namespace {
 	u64 event;
 	unsigned int		mounts; /* # of mounts in the namespace */
 	unsigned int		pending_mounts;
+#ifndef __GENKSYMS__
+	/*
+	 * Arunika: for statmount()/listmount(). Kept beside .list (which
+	 * /proc/<pid>/mounts walks with its cursors) and changed with it,
+	 * under namespace_sem held for write.
+	 *
+	 * dput(), mntget() and others export CRCs that include this private
+	 * struct and struct mount. Prebuilt modules only get pointers to them
+	 * from us, so with the new fields at the end nothing they know moves,
+	 * and the fields are kept out of the CRCs.
+	 */
+	struct rb_root		mnt_tree; /* mounts by mnt_id_unique */
+	struct rb_node		mnt_ns_tree_node; /* node in the mnt_ns_tree */
+	refcount_t		passive; /* number references not pinning @mounts */
+#endif
 } __randomize_layout;
 
 struct mnt_pcp {
@@ -77,6 +92,10 @@ struct mount {
 	int mnt_expiry_mark;		/* true if marked for expiry */
 	struct hlist_head mnt_pins;
 	struct hlist_head mnt_stuck_children;
+#ifndef __GENKSYMS__	/* see struct mnt_namespace */
+	u64 mnt_id_unique;		/* mount ID unique until reboot */
+	struct rb_node mnt_node;	/* node in the ns->mnt_tree */
+#endif
 } __randomize_layout;
 
 #define MNT_NS_INTERNAL ERR_PTR(-EINVAL) /* distinct from any mnt_namespace */
@@ -147,3 +166,12 @@ static inline bool is_anon_ns(struct mnt_namespace *ns)
 }
 
 extern void mnt_cursor_del(struct mnt_namespace *ns, struct mount *cursor);
+
+static inline struct mnt_namespace *to_mnt_ns(struct ns_common *ns)
+{
+	return container_of(ns, struct mnt_namespace, ns);
+}
+
+struct mnt_namespace *__lookup_next_mnt_ns(struct mnt_namespace *mntns,
+					   bool previous);
+unsigned int mnt_ns_nr_mounts(struct mnt_namespace *ns);

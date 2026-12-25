@@ -333,12 +333,18 @@ retry:
 		goto bypass_orig_flow;
 	}
 #endif // #ifdef CONFIG_KSU_SUSFS_SUS_KSTAT
+	if (request_mask & STATX_MNT_ID_UNIQUE) {
+		stat->mnt_id = real_mount(path.mnt)->mnt_id_unique;
+		stat->result_mask |= STATX_MNT_ID_UNIQUE;
+		goto mnt_id_done;
+	}
 	stat->mnt_id = real_mount(path.mnt)->mnt_id;
 #ifdef CONFIG_KSU_SUSFS_SUS_KSTAT
 bypass_orig_flow:
 #endif // #ifdef CONFIG_KSU_SUSFS_SUS_KSTAT
 	stat->result_mask |= STATX_MNT_ID;
 
+mnt_id_done:
 	if (path.mnt->mnt_root == path.dentry)
 		stat->attributes |= STATX_ATTR_MOUNT_ROOT;
 	stat->attributes_mask |= STATX_ATTR_MOUNT_ROOT;

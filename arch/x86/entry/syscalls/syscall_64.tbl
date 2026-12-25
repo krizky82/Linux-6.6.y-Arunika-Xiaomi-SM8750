@@ -375,6 +375,8 @@
 451	common	cachestat		sys_cachestat
 452	common	fchmodat2		sys_fchmodat2
 453	64	map_shadow_stack	sys_map_shadow_stack
+457	common	statmount		sys_statmount
+458	common	listmount		sys_listmount
 462 	common  mseal			sys_mseal
 
 #

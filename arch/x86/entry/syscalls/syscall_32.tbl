@@ -457,4 +457,6 @@
 450	i386	set_mempolicy_home_node		sys_set_mempolicy_home_node
 451	i386	cachestat		sys_cachestat
 452	i386	fchmodat2		sys_fchmodat2
+457	i386	statmount		sys_statmount
+458	i386	listmount		sys_listmount
 462	i386	mseal 			sys_mseal
