@@ -110,10 +110,13 @@ struct tcf_chain *tcf_action_set_ctrlact(struct tc_action *a, int action,
 }
 EXPORT_SYMBOL(tcf_action_set_ctrlact);
 
-/* XXX: For standalone actions, we don't need a RCU grace period either, because
- * actions are always connected to filters and filters are already destroyed in
- * RCU callbacks, so after a RCU grace period actions are already disconnected
- * from filters. Readers later can not find us.
+/* tcf_idr_check_alloc() looks actions up under rcu_read_lock() only, so the
+ * memory has to stay around for a grace period after idr_remove().
+ *
+ * Arunika: upstream adds a rcu_head to struct tc_action for this.  That struct
+ * is embedded at the start of every action and is part of the KMI, so use the
+ * headless variant instead.  All callers can sleep: they either hold
+ * idrinfo->lock, a mutex, or have just dropped it.
  */
 static void free_tcf(struct tc_action *p)
 {
@@ -127,7 +130,7 @@ static void free_tcf(struct tc_action *p)
 	if (chain)
 		tcf_chain_put_by_act(chain);
 
-	kfree(p);
+	kfree_rcu_mightsleep(p);
 }
 
 static void offload_action_hw_count_set(struct tc_action *act,
