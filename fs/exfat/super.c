@@ -214,6 +214,7 @@ static struct inode *exfat_alloc_inode(struct super_block *sb)
 		return NULL;
 
 	init_rwsem(&ei->truncate_lock);
+	mutex_init(&ei->valid_lock);
 	return &ei->vfs_inode;
 }
 

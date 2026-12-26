@@ -323,6 +323,13 @@ struct exfat_inode_info {
 	struct hlist_node i_hash_fat;
 	/* protect bmap against truncate */
 	struct rw_semaphore truncate_lock;
+	/*
+	 * Arunika: held while valid_size is moved over a range that nobody has
+	 * written, and while the file is cut or i_size is extended.  Write
+	 * faults need it and run under mmap_lock, so do not touch user memory
+	 * with it held.  Order: inode lock, valid_lock, folio lock, s_lock.
+	 */
+	struct mutex valid_lock;
 	struct inode vfs_inode;
 	/* File creation time */
 	struct timespec64 i_crtime;
@@ -425,6 +432,24 @@ static inline bool is_valid_cluster(struct exfat_sb_info *sbi,
 static inline loff_t exfat_ondisk_size(const struct inode *inode)
 {
 	return ((loff_t)inode->i_blocks) << 9;
+}
+
+/*
+ * Raise valid_size to @new_size.  The page fault path does this without the
+ * inode lock, so never store a value that was compared earlier.
+ * Returns true if valid_size changed.
+ */
+static inline bool exfat_raise_valid_size(struct exfat_inode_info *ei,
+		loff_t new_size)
+{
+	loff_t old = READ_ONCE(ei->valid_size);
+
+	do {
+		if (new_size <= old)
+			return false;
+	} while (!try_cmpxchg64(&ei->valid_size, &old, new_size));
+
+	return true;
 }
 
 /* super.c */

@@ -337,7 +337,7 @@ static int exfat_get_block(struct inode *inode, sector_t iblock,
 	/* The area has not been written, map and mark as new for create case */
 	if (create) {
 		set_buffer_new(bh_result);
-		ei->valid_size = EXFAT_BLK_TO_B(iblock + max_blocks, sb);
+		exfat_raise_valid_size(ei, EXFAT_BLK_TO_B(iblock + max_blocks, sb));
 		mark_inode_dirty(inode);
 		goto done;
 	}
@@ -447,6 +447,30 @@ static void exfat_write_failed(struct address_space *mapping, loff_t to)
 	}
 }
 
+/*
+ * The bytes from valid_size to the end of its block are not defined on disk.
+ * A write that ends before valid_size in that block reads the whole block
+ * into the page cache, so zero these bytes first or they become readable.
+ */
+static int exfat_zero_invalid_tail(struct inode *inode, loff_t end)
+{
+	struct exfat_inode_info *ei = EXFAT_I(inode);
+	unsigned int blocksize = i_blocksize(inode);
+	loff_t valid_size = READ_ONCE(ei->valid_size);
+	int err = 0;
+
+	if (end >= valid_size || round_up(end, blocksize) <= valid_size ||
+	    valid_size >= i_size_read(inode))
+		return 0;
+
+	mutex_lock(&ei->valid_lock);
+	if (ei->valid_size == valid_size)
+		err = exfat_block_truncate_page(inode, valid_size);
+	mutex_unlock(&ei->valid_lock);
+
+	return err;
+}
+
 static int exfat_write_begin(struct file *file, struct address_space *mapping,
 		loff_t pos, unsigned int len,
 		struct page **pagep, void **fsdata)
@@ -457,6 +481,10 @@ static int exfat_write_begin(struct file *file, struct address_space *mapping,
 		return -EIO;
 
 	*pagep = NULL;
+
+	ret = exfat_zero_invalid_tail(mapping->host, pos + len);
+	if (ret)
+		return ret;
 
 	ret = block_write_begin(mapping, pos, len, pagep, exfat_get_block);
 
@@ -478,10 +506,8 @@ static int exfat_write_end(struct file *file, struct address_space *mapping,
 	if (err < len)
 		exfat_write_failed(mapping, pos+len);
 
-	if (!(err < 0) && pos + err > ei->valid_size) {
-		ei->valid_size = pos + err;
+	if (!(err < 0) && exfat_raise_valid_size(ei, pos + err))
 		mark_inode_dirty(inode);
-	}
 
 	if (!(err < 0) && !(ei->attr & EXFAT_ATTR_ARCHIVE)) {
 		inode_set_mtime_to_ts(inode, inode_set_ctime_current(inode));
@@ -521,10 +547,8 @@ static ssize_t exfat_direct_IO(struct kiocb *iocb, struct iov_iter *iter)
 		 * ->valid_size will not be updated in exfat_get_block(),
 		 * update it here.
 		 */
-		if (ei->valid_size < size) {
-			ei->valid_size = size;
+		if (exfat_raise_valid_size(ei, size))
 			mark_inode_dirty(inode);
-		}
 	} else if (pos < ei->valid_size && ei->valid_size < size) {
 		/* zero the unwritten part in the partially written block */
 		iov_iter_revert(iter, size - ei->valid_size);
@@ -702,7 +726,7 @@ out:
 
 void exfat_evict_inode(struct inode *inode)
 {
-	truncate_inode_pages(&inode->i_data, 0);
+	truncate_inode_pages_final(&inode->i_data);
 
 	if (!inode->i_nlink) {
 		i_size_write(inode, 0);
