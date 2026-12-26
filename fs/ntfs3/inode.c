@@ -316,6 +316,9 @@ next_attr:
 		    memcmp(attr_name(attr), I30_NAME, sizeof(I30_NAME)))
 			goto next_attr;
 
+		if (!attr->non_res)
+			goto out;
+
 		inode->i_size = le64_to_cpu(attr->nres.data_size);
 		ni->i_valid = le64_to_cpu(attr->nres.valid_size);
 		inode_set_bytes(inode, le64_to_cpu(attr->nres.alloc_size));

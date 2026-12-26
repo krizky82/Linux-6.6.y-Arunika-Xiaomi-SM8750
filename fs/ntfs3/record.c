@@ -665,18 +665,26 @@ int mi_pack_runs(struct mft_inode *mi, struct ATTRIB *attr,
 	u32 run_size = asize - run_off;
 	u32 tail = used - aoff - asize;
 	u32 dsize = sbi->record_size - used;
-	u32 avail;
+	u32 avail = (asize + dsize) & ~7u;
+
+	/* The new size of the attribute is aligned to 8, leave room for it. */
+	if (avail <= run_off)
+		return -ENOSPC;
+	avail -= run_off;
+
+	/*
+	 * Arunika: check how much fits before anything is changed: run_pack()
+	 * ends the runs in the buffer even if it can't pack any. Packing
+	 * nothing is right for an empty attribute only.
+	 */
+	err = run_pack(run, svcn, len, NULL, avail, &plen);
+	if (err < 0)
+		return err;
+	if (len && !plen)
+		return -ENOSPC;
 
 	/* Make a maximum gap in current record. */
 	memmove(next + dsize, next, tail);
-
-	/* Leave room for the 8-byte ALIGN() to avoid OOB write */
-	avail = (run_size + dsize) & ~7u;
-
-	if (!avail) {
-		memmove(next, next + dsize, tail);
-		return -ENOSPC;
-	}
 
 	/* Pack as much as possible. */
 	err = run_pack(run, svcn, len, Add2Ptr(attr, run_off), avail,
@@ -686,17 +694,13 @@ int mi_pack_runs(struct mft_inode *mi, struct ATTRIB *attr,
 		return err;
 	}
 
-	if (!plen) {
-		memmove(next, next + dsize, tail);
-		return -ENOSPC;
-	}
-
-	new_run_size = ALIGN(err, 8);
+	new_run_size = ALIGN(run_off + err, 8) - run_off;
 
 	memmove(next + new_run_size - run_size, next + dsize, tail);
 
 	attr->size = cpu_to_le32(asize + new_run_size - run_size);
-	attr->nres.evcn = cpu_to_le64(svcn + plen - 1);
+	/* An empty attribute ends at -1, don't wrap at 32 bits. */
+	attr->nres.evcn = cpu_to_le64((u64)svcn + plen - 1);
 	rec->used = cpu_to_le32(used + new_run_size - run_size);
 	mi->dirty = true;
 

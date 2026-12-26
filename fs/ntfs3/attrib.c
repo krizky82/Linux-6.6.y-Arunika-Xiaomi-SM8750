@@ -491,7 +491,7 @@ again_1:
 		le = le_b;
 		attr = ni_find_attr(ni, attr_b, &le, type, name, name_len, &vcn,
 				    &mi);
-		if (!attr) {
+		if (!attr || !attr->non_res) {
 			err = -EINVAL;
 			goto bad_inode;
 		}
@@ -739,8 +739,13 @@ pack_runs:
 
 			le = (struct ATTR_LIST_ENTRY *)((u8 *)le - le_sz);
 		} else {
-			attr->nres.evcn = cpu_to_le64((u64)vcn - 1);
-			mi->dirty = true;
+			/*
+			 * Arunika: the attribute gets empty. Drop its runs from
+			 * the record too, other drivers and chkdsk look at them.
+			 */
+			err = mi_pack_runs(mi, attr, run, 0);
+			if (err)
+				goto out;
 		}
 
 		attr_b->nres.alloc_size = cpu_to_le64(new_alloc_tmp);
@@ -801,7 +806,7 @@ pack_runs:
 
 		attr = mi_find_attr(ni, mi, NULL, type, name, name_len,
 				    &le->id);
-		if (!attr) {
+		if (!attr || !attr->non_res) {
 			err = -EINVAL;
 			goto bad_inode;
 		}
@@ -864,7 +869,7 @@ undo_2:
 		le = le_b;
 		attr = ni_find_attr(ni, attr_b, &le, type, name, name_len,
 				    &svcn, &mi);
-		if (!attr)
+		if (!attr || !attr->non_res)
 			goto bad_inode;
 	}
 
@@ -975,7 +980,7 @@ int attr_data_get_block(struct ntfs_inode *ni, CLST vcn, CLST clen, CLST *lcn,
 	if (le_b && (vcn < svcn || evcn1 <= vcn)) {
 		attr = ni_find_attr(ni, attr_b, &le, ATTR_DATA, NULL, 0, &vcn,
 				    &mi);
-		if (!attr) {
+		if (!attr || !attr->non_res) {
 			err = -EINVAL;
 			goto out;
 		}
@@ -1046,7 +1051,7 @@ int attr_data_get_block(struct ntfs_inode *ni, CLST vcn, CLST clen, CLST *lcn,
 			/* Load runs for truncated vcn. */
 			attr2 = ni_find_attr(ni, attr_b, &le_b, ATTR_DATA, NULL,
 					     0, &vcn, &mi);
-			if (!attr2) {
+			if (!attr2 || !attr2->non_res) {
 				err = -EINVAL;
 				goto out;
 			}
@@ -1061,7 +1066,7 @@ int attr_data_get_block(struct ntfs_inode *ni, CLST vcn, CLST clen, CLST *lcn,
 
 			attr2 = ni_find_attr(ni, attr_b, &le_b, ATTR_DATA, NULL,
 					       0, &vcn0, &mi);
-			if (!attr2) {
+			if (!attr2 || !attr2->non_res) {
 				err = -EINVAL;
 				goto out;
 			}
@@ -1119,8 +1124,14 @@ int attr_data_get_block(struct ntfs_inode *ni, CLST vcn, CLST clen, CLST *lcn,
 
 repack:
 	err = mi_pack_runs(mi, attr, run, max(end, evcn1) - svcn);
-	if (err)
+	if (err) {
+		if (le64_to_cpu(attr_b->nres.total_size) != total_size0)
+			goto undo1;
+		/* The record is not changed yet. Free the new clusters. */
+		run_deallocate_ex(sbi, run, vcn, alen, NULL, false);
+		run_truncate(run, 0);
 		goto out;
+	}
 
 	attr_b->nres.total_size = cpu_to_le64(total_size);
 	inode_set_bytes(&ni->vfs_inode, total_size);
@@ -1176,6 +1187,10 @@ repack:
 
 	/* Estimate next attribute. */
 	attr = ni_find_attr(ni, attr, &le, ATTR_DATA, NULL, 0, &svcn, &mi);
+	if (attr && !attr->non_res) {
+		err = -EINVAL;
+		goto out;
+	}
 
 	if (!attr) {
 		/* Insert new attribute segment. */
@@ -1209,7 +1224,7 @@ repack:
 		}
 
 		attr = mi_find_attr(ni, mi, NULL, ATTR_DATA, NULL, 0, &le->id);
-		if (!attr) {
+		if (!attr || !attr->non_res) {
 			err = -EINVAL;
 			goto out;
 		}
@@ -1723,7 +1738,7 @@ int attr_allocate_frame(struct ntfs_inode *ni, CLST frame, size_t compr_size,
 		le = le_b;
 		attr = ni_find_attr(ni, attr_b, &le, ATTR_DATA, NULL, 0, &vcn,
 				    &mi);
-		if (!attr) {
+		if (!attr || !attr->non_res) {
 			err = -EINVAL;
 			goto out;
 		}
@@ -1826,6 +1841,10 @@ repack:
 
 	/* Estimate next attribute. */
 	attr = ni_find_attr(ni, attr, &le, ATTR_DATA, NULL, 0, &svcn, &mi);
+	if (attr && !attr->non_res) {
+		err = -EINVAL;
+		goto out;
+	}
 
 	if (attr) {
 		CLST alloc = bytes_to_cluster(
@@ -1856,7 +1875,7 @@ repack:
 
 			attr = mi_find_attr(ni, mi, NULL, ATTR_DATA, NULL, 0,
 					    &le->id);
-			if (!attr) {
+			if (!attr || !attr->non_res) {
 				err = -EINVAL;
 				goto out;
 			}
@@ -1997,7 +2016,7 @@ int attr_collapse_range(struct ntfs_inode *ni, u64 vbo, u64 bytes)
 		le = le_b;
 		attr = ni_find_attr(ni, attr_b, &le, ATTR_DATA, NULL, 0, &vcn,
 				    &mi);
-		if (!attr) {
+		if (!attr || !attr->non_res) {
 			err = -EINVAL;
 			goto out;
 		}
@@ -2101,7 +2120,7 @@ int attr_collapse_range(struct ntfs_inode *ni, u64 vbo, u64 bytes)
 				/* Look for required attribute. */
 				attr = mi_find_attr(ni, mi, NULL, ATTR_DATA,
 						    NULL, 0, &le->id);
-				if (!attr) {
+				if (!attr || !attr->non_res) {
 					err = -EINVAL;
 					goto out;
 				}
@@ -2114,7 +2133,7 @@ int attr_collapse_range(struct ntfs_inode *ni, u64 vbo, u64 bytes)
 			break;
 
 		attr = ni_enum_attr_ex(ni, attr, &le, &mi);
-		if (!attr) {
+		if (!attr || !attr->non_res) {
 			err = -EINVAL;
 			goto out;
 		}
@@ -2260,7 +2279,7 @@ int attr_punch_hole(struct ntfs_inode *ni, u64 vbo, u64 bytes, u32 *frame_size)
 		le = le_b;
 		attr = ni_find_attr(ni, attr_b, &le, ATTR_DATA, NULL, 0, &vcn,
 				    &mi);
-		if (!attr) {
+		if (!attr || !attr->non_res) {
 			err = -EINVAL;
 			goto bad_inode;
 		}
@@ -2332,7 +2351,7 @@ next_attr:
 
 		/* Get next attribute segment. */
 		attr = ni_enum_attr_ex(ni, attr, &le, &mi);
-		if (!attr) {
+		if (!attr || !attr->non_res) {
 			err = -EINVAL;
 			goto bad_inode;
 		}
@@ -2493,7 +2512,7 @@ int attr_insert_range(struct ntfs_inode *ni, u64 vbo, u64 bytes)
 		le = le_b;
 		attr = ni_find_attr(ni, attr_b, &le, ATTR_DATA, NULL, 0, &vcn,
 				    &mi);
-		if (!attr) {
+		if (!attr || !attr->non_res) {
 			err = -EINVAL;
 			goto bad_inode;
 		}
@@ -2520,7 +2539,7 @@ int attr_insert_range(struct ntfs_inode *ni, u64 vbo, u64 bytes)
 	next_svcn = le64_to_cpu(attr->nres.evcn) + 1;
 
 	while ((attr = ni_enum_attr_ex(ni, attr, &le, &mi)) &&
-	       attr->type == ATTR_DATA && !attr->name_len) {
+	       attr->type == ATTR_DATA && !attr->name_len && attr->non_res) {
 		le64_add_cpu(&attr->nres.svcn, len);
 		le64_add_cpu(&attr->nres.evcn, len);
 		if (le) {
@@ -2595,7 +2614,7 @@ undo_insert_range:
 		le = le_b;
 		attr = ni_find_attr(ni, attr_b, &le, ATTR_DATA, NULL, 0, &vcn,
 				    &mi);
-		if (!attr) {
+		if (!attr || !attr->non_res) {
 			goto bad_inode;
 		}
 
@@ -2613,7 +2632,7 @@ undo_insert_range:
 		goto bad_inode;
 
 	while ((attr = ni_enum_attr_ex(ni, attr, &le, &mi)) &&
-	       attr->type == ATTR_DATA && !attr->name_len) {
+	       attr->type == ATTR_DATA && !attr->name_len && attr->non_res) {
 		le64_sub_cpu(&attr->nres.svcn, len);
 		le64_sub_cpu(&attr->nres.evcn, len);
 		if (le) {
