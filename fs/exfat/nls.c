@@ -631,7 +631,11 @@ static int exfat_nls_to_ucs2(struct super_block *sb,
 		unilen++;
 	}
 
-	if (p_cstring[i] != '\0')
+	/*
+	 * Compare with len, not with the end of the string: the caller has
+	 * already cut trailing periods off by passing a shorter len.
+	 */
+	if (i < len)
 		lossy |= NLS_NAME_OVERLEN;
 
 	*uniname = '\0';
