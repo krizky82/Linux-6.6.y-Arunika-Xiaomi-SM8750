@@ -58,6 +58,12 @@ struct xsk_buff_pool {
 	struct list_head xskb_list;
 	u32 heads_cnt;
 	u16 queue_id;
+#ifndef __GENKSYMS__
+	/* Protects generic receive in shared and non-shared umem mode.
+	 * Arunika: sits in the padding before fq, no other member moves.
+	 */
+	spinlock_t rx_lock;
+#endif
 
 	/* Data path members as close to free_heads at the end as possible. */
 	struct xsk_queue *fq ____cacheline_aligned_in_smp;
