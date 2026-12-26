@@ -6631,8 +6631,11 @@ static void perf_mmap_close(struct vm_area_struct *vma)
 	/*
 	 * The AUX buffer is strictly a sub-buffer, serialize using aux_mutex
 	 * to avoid complications.
+	 *
+	 * Arunika: rb::aux_pgoff is still 0 while rb_alloc_aux() runs, don't
+	 * take the data mapping at offset 0 for the AUX area.
 	 */
-	if (rb_has_aux(rb) && vma->vm_pgoff == rb->aux_pgoff &&
+	if (vma->vm_pgoff && rb_has_aux(rb) && vma->vm_pgoff == rb->aux_pgoff &&
 	    atomic_dec_and_mutex_lock(&rb->aux_mmap_count, &rb->aux_mutex)) {
 		/*
 		 * Stop all AUX events that are writing to this buffer,
