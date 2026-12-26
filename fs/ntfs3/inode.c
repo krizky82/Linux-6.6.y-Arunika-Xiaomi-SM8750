@@ -396,6 +396,14 @@ next_attr:
 			 */
 			inode->i_mode = mode;
 			ntfs_get_wsl_perm(inode);
+			/*
+			 * Arunika: 'dir' and 'file' share memory in ntfs_inode.
+			 * Do not let $LXMOD turn a directory into something
+			 * else, or something else into a directory.
+			 */
+			if (S_ISDIR(inode->i_mode) != S_ISDIR(mode))
+				inode->i_mode = (mode & S_IFMT) |
+						(inode->i_mode & ~S_IFMT);
 			mode = inode->i_mode;
 		}
 		goto next_attr;
