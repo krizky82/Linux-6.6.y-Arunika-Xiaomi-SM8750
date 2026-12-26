@@ -381,6 +381,14 @@ static int validate_nsset(struct nsset *nsset, struct pid *pid)
 	struct nsproxy *nsp;
 	struct task_struct *tsk;
 
+	/*
+	 * Arunika: require the target to be visible in the caller's pid
+	 * namespace, like the pidfs ioctls that open its namespaces. A pidfd
+	 * can come from outside of a container.
+	 */
+	if (!pid_vnr(pid))
+		return -EREMOTE;
+
 	/* Take a "snapshot" of the target task's namespaces. */
 	rcu_read_lock();
 	tsk = pid_task(pid, PIDTYPE_PID);

@@ -114,8 +114,15 @@ static __poll_t pidfd_poll(struct file *file, struct poll_table_struct *pts)
 	return poll_flags;
 }
 
-static long pidfd_info(struct task_struct *task, unsigned int cmd, unsigned long arg)
+static bool pidfs_task_owns_pid(struct task_struct *task, struct pid *pid)
 {
+	guard(rcu)();
+	return pid_task(pid, PIDTYPE_PID) == task;
+}
+
+static long pidfd_info(struct pid *pid, unsigned int cmd, unsigned long arg)
+{
+	struct task_struct *task __free(put_task) = NULL;
 	struct pidfd_info __user *uinfo = (struct pidfd_info __user *)arg;
 	size_t usize = _IOC_SIZE(cmd);
 	struct pidfd_info kinfo = {};
@@ -133,6 +140,11 @@ static long pidfd_info(struct task_struct *task, unsigned int cmd, unsigned long
 
 	if (copy_from_user(&mask, &uinfo->mask, sizeof(mask)))
 		return -EFAULT;
+
+again:
+	task = get_pid_task(pid, PIDTYPE_PID);
+	if (!task)
+		return -ESRCH;
 
 	c = get_task_cred(task);
 	if (!c)
@@ -166,20 +178,33 @@ static long pidfd_info(struct task_struct *task, unsigned int cmd, unsigned long
 	 * task might return as soon as the copy_to_user finishes, but that's ok
 	 * and userspace expects that might happen and can act accordingly, so
 	 * this is just best-effort. What we can do however is checking that all
-	 * the fields are set correctly, or return ESRCH to avoid providing
-	 * incomplete information. */
+	 * the fields are set correctly, to avoid providing incomplete
+	 * information.
+	 */
 
 	kinfo.ppid = task_ppid_nr_ns(task, NULL);
 	kinfo.tgid = task_tgid_vnr(task);
-	kinfo.pid = task_pid_vnr(task);
+	kinfo.pid = pid_vnr(pid);
 	kinfo.mask |= PIDFD_INFO_PID;
 
 	/*
-	 * A ppid of 0 is valid: the parent may be outside of the caller's pid
-	 * namespace, e.g. for a task that joined it with setns().
+	 * The task was reaped, or lost @pid to a sub-thread that called exec,
+	 * while we were looking at it. Start over: the task is gone now, or
+	 * there is a new one. Don't go by ->thread_pid, exchange_tids()
+	 * updates it only after it has moved @pid.
+	 *
+	 * A NULL ->thread_pid is the exception: the task was reaped. It makes
+	 * the ppid read as 0, and can be visible before the task has left @pid.
+	 * Otherwise a ppid of 0 is valid: the parent may be outside of the
+	 * caller's pid namespace, e.g. for a task that joined it with setns().
 	 */
-	if (kinfo.pid == 0 || kinfo.tgid == 0)
-		return -ESRCH;
+	if (!pidfs_task_owns_pid(task, pid) || !pid_alive(task) ||
+	    kinfo.tgid == 0) {
+		put_task_struct(task);
+		task = NULL;
+		memset(&kinfo, 0, sizeof(kinfo));
+		goto again;
+	}
 
 	/*
 	 * If userspace and the kernel have the same struct size it can just
@@ -242,13 +267,13 @@ static long pidfd_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 	if (!pid_vnr(pid))
 		return -EREMOTE;
 
+	/* Extensible IOCTL that does not open namespace FDs, take a shortcut */
+	if (_IOC_NR(cmd) == _IOC_NR(PIDFD_GET_INFO))
+		return pidfd_info(pid, cmd, arg);
+
 	task = get_pid_task(pid, PIDTYPE_PID);
 	if (!task)
 		return -ESRCH;
-
-	/* Extensible IOCTL that does not open namespace FDs, take a shortcut */
-	if (_IOC_NR(cmd) == _IOC_NR(PIDFD_GET_INFO))
-		return pidfd_info(task, cmd, arg);
 
 	if (arg)
 		return -EINVAL;
