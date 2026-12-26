@@ -58,11 +58,41 @@ struct nf_conntrack_expect {
 #endif
 
 	struct rcu_head rcu;
+
+#ifndef __GENKSYMS__
+	/* Arunika: copies of what lockless readers need from the master.  An
+	 * expectation holds no reference on it and conntracks are
+	 * SLAB_TYPESAFE_RCU, so under rcu_read_lock() alone exp->master may
+	 * already be another connection, even in another netns.
+	 *
+	 * All set by nf_ct_expect_alloc(), the only place that allocates this
+	 * struct, so growing it at the end is fine for the KMI.
+	 */
+	possible_net_t net;
+#ifdef CONFIG_NF_CONNTRACK_ZONES
+	struct nf_conntrack_zone zone;
+#endif
+	/* Helper of the master, the one that created this expectation.
+	 * Upstream calls this one "helper" and ours "assign_helper".
+	 */
+	struct nf_conntrack_helper __rcu *master_helper;
+	struct nf_conntrack_tuple master_tuple;
+#endif
 };
 
 static inline struct net *nf_ct_exp_net(struct nf_conntrack_expect *exp)
 {
-	return nf_ct_net(exp->master);
+	return read_pnet(&exp->net);
+}
+
+static inline bool nf_ct_exp_zone_equal_any(const struct nf_conntrack_expect *a,
+					    const struct nf_conntrack_zone *b)
+{
+#ifdef CONFIG_NF_CONNTRACK_ZONES
+	return a->zone.id == b->id;
+#else
+	return true;
+#endif
 }
 
 #define NF_CT_EXP_POLICY_NAME_LEN	16

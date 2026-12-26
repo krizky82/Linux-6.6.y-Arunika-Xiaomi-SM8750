@@ -113,8 +113,8 @@ nf_ct_exp_equal(const struct nf_conntrack_tuple *tuple,
 		const struct net *net)
 {
 	return nf_ct_tuple_mask_cmp(tuple, &i->tuple, &i->mask) &&
-	       net_eq(net, nf_ct_net(i->master)) &&
-	       nf_ct_zone_equal_any(i->master, zone);
+	       net_eq(net, read_pnet(&i->net)) &&
+	       nf_ct_exp_zone_equal_any(i, zone);
 }
 
 bool nf_ct_remove_expect(struct nf_conntrack_expect *exp)
@@ -304,11 +304,14 @@ EXPORT_SYMBOL_GPL(nf_ct_unexpect_related);
  * The master conntrack refcount is not incremented; expectations
  * are always killed before the master conntrack is destroyed.
  *
+ * The caller must hold a reference on @me and be in a RCU read side section.
+ *
  * Return: a new expectation on success or NULL on failure.
  */
 struct nf_conntrack_expect *nf_ct_expect_alloc(struct nf_conn *me)
 {
 	struct nf_conntrack_expect *new;
+	struct nf_conn_help *help;
 
 	if (!nf_ct_master_acceptable(me))
 		return NULL;
@@ -318,6 +321,15 @@ struct nf_conntrack_expect *nf_ct_expect_alloc(struct nf_conn *me)
 		return NULL;
 
 	new->master = me;
+	new->master_tuple = me->tuplehash[IP_CT_DIR_ORIGINAL].tuple;
+	write_pnet(&new->net, nf_ct_net(me));
+#ifdef CONFIG_NF_CONNTRACK_ZONES
+	new->zone = me->zone;
+#endif
+	help = nfct_help(me);
+	if (help)
+		rcu_assign_pointer(new->master_helper,
+				   rcu_dereference(help->helper));
 	refcount_set(&new->use, 1);
 	return new;
 }
@@ -710,7 +722,7 @@ static int exp_seq_show(struct seq_file *s, void *v)
 	if (expect->flags & NF_CT_EXPECT_USERSPACE)
 		seq_printf(s, "%sUSERSPACE", delim);
 
-	helper = rcu_dereference(nfct_help(expect->master)->helper);
+	helper = rcu_dereference(expect->master_helper);
 	if (helper) {
 		seq_printf(s, "%s%s", expect->flags ? " " : "", helper->name);
 		if (helper->expect_policy[expect->class].name[0])
