@@ -523,10 +523,15 @@ out:
 	if (err == 1) {
 		/* 'ctx' is full. */
 		err = 0;
-	} else if (err == -ENOENT) {
-		err = 0;
-		ctx->pos = pos;
 	} else if (err < 0) {
+		/*
+		 * Arunika: -ENOENT means that the bitmap or the index allocation
+		 * is missing (damaged directory). Do not report success with the
+		 * old position: names were already emitted, so the caller would
+		 * read the same names again, forever.
+		 */
+		if (err == -ENOENT)
+			err = -EINVAL;
 		if (err == -EINVAL)
 			ntfs_inode_err(dir, "directory corrupted");
 		ctx->pos = eod;
@@ -568,6 +573,15 @@ static int ntfs_dir_count(struct inode *dir, bool *is_empty, size_t *dirs,
 			if (e_size < sizeof(struct NTFS_DE) ||
 			    off + e_size > end)
 				break;
+
+			/*
+			 * Arunika: the root points to index blocks, but the
+			 * directory has none: the names in them are unreachable.
+			 */
+			if (!max_indx && de_has_vcn(e)) {
+				err = -EINVAL;
+				goto out;
+			}
 
 			if (de_is_last(e))
 				break;
@@ -627,7 +641,12 @@ bool dir_is_empty(struct inode *dir)
 {
 	bool is_empty = false;
 
-	ntfs_dir_count(dir, &is_empty, NULL, NULL);
+	/*
+	 * Arunika: a directory that can not be read is not known to be empty.
+	 * Do not let rmdir drop the files in it.
+	 */
+	if (ntfs_dir_count(dir, &is_empty, NULL, NULL))
+		return false;
 
 	return is_empty;
 }
