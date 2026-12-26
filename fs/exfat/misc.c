@@ -43,6 +43,9 @@ void __exfat_fs_error(struct super_block *sb, int report, const char *fmt, ...)
 		va_end(args);
 	}
 
+	/* Arunika: the volume needs a check, do not call it clean on unmount */
+	EXFAT_SB(sb)->vol_flags_persistent |= VOLUME_DIRTY;
+
 	if (opts->errors == EXFAT_ERRORS_PANIC) {
 		panic("exFAT-fs (%s): fs panic from previous error\n",
 			sb->s_id);
