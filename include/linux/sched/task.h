@@ -41,6 +41,10 @@ struct kernel_clone_args {
 	void *fn_arg;
 	struct cgroup *cgrp;
 	struct css_set *cset;
+#ifndef __GENKSYMS__
+	/* Arunika: only the core kernel allocates this struct */
+	unsigned int kill_seq;
+#endif
 };
 
 /*

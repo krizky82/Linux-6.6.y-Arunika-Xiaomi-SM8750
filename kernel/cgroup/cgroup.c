@@ -104,10 +104,16 @@ struct android_cgroup_pids_state {
 #endif
 
 /* Keep the published KMI extension type unchanged. */
-#if IS_ENABLED(CONFIG_ANDROID_CGROUP_PIDS_KMI_EXT) || \
-	IS_ENABLED(CONFIG_ANDROID_CGROUP_HUGETLB_KMI_EXT)
 struct android_cgroup_kmi_ext {
 	struct cgroup_kmi_ext_info info;
+	/*
+	 * Sequence number for cgroup.kill, serialized by css_set_lock. Odd
+	 * while a kill is in progress, see cgroup_post_fork().
+	 *
+	 * Don't use the holes in struct cgroup for this, they are taken: the
+	 * perf sidecar below hides its pointer in them.
+	 */
+	unsigned int kill_seq;
 #ifdef CONFIG_ANDROID_CGROUP_PIDS_KMI_EXT
 	struct android_cgroup_pids_state pids;
 #endif
@@ -173,7 +179,35 @@ static void android_cgroup_kmi_ext_free(struct cgroup *cgrp)
 	cgrp->kmi_ext_info = NULL;
 	kfree(ext);
 }
-#endif
+
+/* Root cgroups have no extension, and no cgroup.kill either. */
+static unsigned int *cgroup_kill_seq(struct cgroup *cgrp)
+{
+	if (!cgroup_parent(cgrp))
+		return NULL;
+
+	return &container_of(cgrp->kmi_ext_info, struct android_cgroup_kmi_ext,
+			     info)->kill_seq;
+}
+
+static unsigned int cgroup_read_kill_seq(struct cgroup *cgrp)
+{
+	unsigned int *seq = cgroup_kill_seq(cgrp);
+
+	lockdep_assert_held(&css_set_lock);
+
+	return seq ? *seq : 0;
+}
+
+static void cgroup_inc_kill_seq(struct cgroup *cgrp)
+{
+	unsigned int *seq = cgroup_kill_seq(cgrp);
+
+	spin_lock_irq(&css_set_lock);
+	if (seq)
+		(*seq)++;
+	spin_unlock_irq(&css_set_lock);
+}
 
 #ifdef CONFIG_ANDROID_CGROUP_NET_CLASSID_KMI_EXT
 /*
@@ -5032,9 +5066,7 @@ static void __cgroup_kill(struct cgroup *cgrp)
 
 	lockdep_assert_held(&cgroup_mutex);
 
-	spin_lock_irq(&css_set_lock);
-	set_bit(CGRP_KILL, &cgrp->flags);
-	spin_unlock_irq(&css_set_lock);
+	cgroup_inc_kill_seq(cgrp);
 
 	css_task_iter_start(&cgrp->self, CSS_TASK_ITER_THREADED, &it);
 	while ((task = css_task_iter_next(&it))) {
@@ -5050,9 +5082,7 @@ static void __cgroup_kill(struct cgroup *cgrp)
 	}
 	css_task_iter_end(&it);
 
-	spin_lock_irq(&css_set_lock);
-	clear_bit(CGRP_KILL, &cgrp->flags);
-	spin_unlock_irq(&css_set_lock);
+	cgroup_inc_kill_seq(cgrp);
 }
 
 static void cgroup_kill(struct cgroup *cgrp)
@@ -6831,11 +6861,8 @@ static void css_free_rwork_fn(struct work_struct *work)
 #ifdef CONFIG_ANDROID_CGROUP_PERF_KMI_EXT
 			android_perf_cgroup_free(cgrp);
 #endif
-	#if IS_ENABLED(CONFIG_ANDROID_CGROUP_PIDS_KMI_EXT) || \
-		IS_ENABLED(CONFIG_ANDROID_CGROUP_HUGETLB_KMI_EXT)
 			/* Sidecars may be pinned by a dying task or reservation. */
 			android_cgroup_kmi_ext_free(cgrp);
-	#endif
 			kfree(cgrp);
 		} else {
 			/*
@@ -7084,16 +7111,9 @@ static struct cgroup *cgroup_create(struct cgroup *parent, const char *name,
 			goto out_psi_free;
 	}
 
-	#if IS_ENABLED(CONFIG_ANDROID_CGROUP_PIDS_KMI_EXT) || \
-		IS_ENABLED(CONFIG_ANDROID_CGROUP_HUGETLB_KMI_EXT)
 	ret = android_cgroup_kmi_ext_alloc(cgrp);
 	if (ret)
 		goto out_psi_free;
-#else
-	cgrp->kmi_ext_info = kzalloc(sizeof(*cgrp->kmi_ext_info), GFP_KERNEL);
-	if (!cgrp->kmi_ext_info)
-		goto out_psi_free;
-#endif
 
 #ifdef CONFIG_ANDROID_CGROUP_PERF_KMI_EXT
 	if (cgroup_on_dfl(cgrp)) {
@@ -7175,13 +7195,7 @@ static struct cgroup *cgroup_create(struct cgroup *parent, const char *name,
 	return cgrp;
 
 out_psi_free:
-	#if IS_ENABLED(CONFIG_ANDROID_CGROUP_PIDS_KMI_EXT) || \
-		IS_ENABLED(CONFIG_ANDROID_CGROUP_HUGETLB_KMI_EXT)
 	android_cgroup_kmi_ext_free(cgrp);
-	#else
-	kfree(cgrp->kmi_ext_info);
-	cgrp->kmi_ext_info = NULL;
-	#endif
 	psi_cgroup_free(cgrp);
 out_kernfs_remove:
 	kernfs_remove(cgrp->kn);
@@ -7420,10 +7434,6 @@ static int cgroup_destroy_locked(struct cgroup *cgrp)
 	spin_lock_irq(&css_set_lock);
 	list_for_each_entry(link, &cgrp->cset_links, cset_link)
 		link->cset->dead = true;
-	#if !IS_ENABLED(CONFIG_ANDROID_CGROUP_PIDS_KMI_EXT) && \
-		!IS_ENABLED(CONFIG_ANDROID_CGROUP_HUGETLB_KMI_EXT)
-	kfree(cgrp->kmi_ext_info);
-	#endif
 	spin_unlock_irq(&css_set_lock);
 
 	/* initiate massacre of all css's */
@@ -7969,6 +7979,7 @@ static int cgroup_css_set_fork(struct kernel_clone_args *kargs)
 	spin_lock_irq(&css_set_lock);
 	cset = task_css_set(current);
 	get_css_set(cset);
+	kargs->kill_seq = cgroup_read_kill_seq(cset->dfl_cgrp);
 	spin_unlock_irq(&css_set_lock);
 
 	if (!(kargs->flags & CLONE_INTO_CGROUP)) {
@@ -8033,6 +8044,10 @@ static int cgroup_css_set_fork(struct kernel_clone_args *kargs)
 	put_css_set(cset);
 	fput(f);
 	kargs->cgrp = dst_cgrp;
+	/* cgroup_mutex is held until cgroup_post_fork(), this can't change */
+	spin_lock_irq(&css_set_lock);
+	kargs->kill_seq = cgroup_read_kill_seq(dst_cgrp);
+	spin_unlock_irq(&css_set_lock);
 	return ret;
 
 err:
@@ -8179,6 +8194,7 @@ void cgroup_post_fork(struct task_struct *child,
 		      struct kernel_clone_args *kargs)
 	__releases(&cgroup_threadgroup_rwsem) __releases(&cgroup_mutex)
 {
+	unsigned int cgrp_kill_seq = 0;
 	unsigned long cgrp_flags = 0;
 	bool kill = false;
 	struct cgroup_subsys *ss;
@@ -8192,10 +8208,10 @@ void cgroup_post_fork(struct task_struct *child,
 
 	/* init tasks are special, only link regular threads */
 	if (likely(child->pid)) {
-		if (kargs->cgrp)
-			cgrp_flags = kargs->cgrp->flags;
-		else
-			cgrp_flags = cset->dfl_cgrp->flags;
+		struct cgroup *cgrp = kargs->cgrp ?: cset->dfl_cgrp;
+
+		cgrp_flags = cgrp->flags;
+		cgrp_kill_seq = cgroup_read_kill_seq(cgrp);
 
 		WARN_ON_ONCE(!list_empty(&child->cg_list));
 		cset->nr_tasks++;
@@ -8226,11 +8242,17 @@ void cgroup_post_fork(struct task_struct *child,
 		}
 
 		/*
-		 * If the cgroup is to be killed notice it now and take the
+		 * If the cgroup was killed since cgroup_can_fork(), take the
 		 * child down right after we finished preparing it for
 		 * userspace.
+		 *
+		 * Arunika: same if a kill was in progress back then. The
+		 * parent may have passed the signal check in copy_process()
+		 * before it was signalled, and the walk may have ended before
+		 * the child got linked above.
 		 */
-		kill = test_bit(CGRP_KILL, &cgrp_flags);
+		kill = kargs->kill_seq != cgrp_kill_seq ||
+		       (kargs->kill_seq & 1);
 	}
 
 	spin_unlock_irq(&css_set_lock);
