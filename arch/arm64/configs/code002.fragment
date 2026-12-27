@@ -200,3 +200,17 @@ CONFIG_NFS_USE_LEGACY_DNS=y
 # CONFIG_NFS_DEBUG is not set
 # CONFIG_SUNRPC_DEBUG is not set
 CONFIG_NET_SCH_CAKE=y
+
+# ===== Container features: XFS, NBD, autofs, Yama (built in) =====
+# For the Ubuntu container. None of these is in Xiaomi's vendor modules, and
+# none changes a KMI type or symbol CRC (checked against the official ABI and
+# the device modules). CIFS stays off: Xiaomi's cifs.ko already provides it.
+CONFIG_XFS_FS=y
+CONFIG_XFS_POSIX_ACL=y
+# CONFIG_XFS_RT is not set
+# CONFIG_XFS_ONLINE_SCRUB is not set
+# CONFIG_XFS_WARN is not set
+# CONFIG_XFS_DEBUG is not set
+CONFIG_BLK_DEV_NBD=y
+CONFIG_AUTOFS_FS=y
+CONFIG_SECURITY_YAMA=y
