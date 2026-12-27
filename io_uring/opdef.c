@@ -33,6 +33,7 @@
 #include "poll.h"
 #include "cancel.h"
 #include "rw.h"
+#include "truncate.h"
 
 static int io_no_issue(struct io_kiocb *req, unsigned int issue_flags)
 {
@@ -428,6 +429,60 @@ const struct io_issue_def io_issue_defs[] = {
 #else
 		.prep			= io_eopnotsupp_prep,
 #endif
+	},	[IORING_OP_READ_MULTISHOT] = {
+		.needs_file		= 1,
+		.unbound_nonreg_file	= 1,
+		.pollin			= 1,
+		.buffer_select		= 1,
+		.audit_skip		= 1,
+		.prep			= io_read_mshot_prep,
+		.issue			= io_read_mshot,
+	},
+	/* waitid and futex: opcode numbers reserved, not implemented yet */
+	[IORING_OP_WAITID] = {
+		.not_supported		= 1,
+		.prep			= io_eopnotsupp_prep,
+	},
+	[IORING_OP_FUTEX_WAIT] = {
+		.not_supported		= 1,
+		.prep			= io_eopnotsupp_prep,
+	},
+	[IORING_OP_FUTEX_WAKE] = {
+		.not_supported		= 1,
+		.prep			= io_eopnotsupp_prep,
+	},
+	[IORING_OP_FUTEX_WAITV] = {
+		.not_supported		= 1,
+		.prep			= io_eopnotsupp_prep,
+	},
+	[IORING_OP_FIXED_FD_INSTALL] = {
+		.needs_file		= 1,
+		.prep			= io_install_fixed_fd_prep,
+		.issue			= io_install_fixed_fd,
+	},
+	[IORING_OP_FTRUNCATE] = {
+		.needs_file		= 1,
+		.hash_reg_file		= 1,
+		.prep			= io_ftruncate_prep,
+		.issue			= io_ftruncate,
+	},
+	[IORING_OP_BIND] = {
+#if defined(CONFIG_NET)
+		.needs_file		= 1,
+		.prep			= io_bind_prep,
+		.issue			= io_bind,
+#else
+		.prep			= io_eopnotsupp_prep,
+#endif
+	},
+	[IORING_OP_LISTEN] = {
+#if defined(CONFIG_NET)
+		.needs_file		= 1,
+		.prep			= io_listen_prep,
+		.issue			= io_listen,
+#else
+		.prep			= io_eopnotsupp_prep,
+#endif
 	},
 };
 
@@ -648,6 +703,37 @@ const struct io_cold_def io_cold_defs[] = {
 		.cleanup		= io_send_zc_cleanup,
 		.fail			= io_sendrecv_fail,
 #endif
+	},	[IORING_OP_READ_MULTISHOT] = {
+		.async_size		= sizeof(struct io_async_rw),
+		.name			= "READ_MULTISHOT",
+		.cleanup		= io_readv_writev_cleanup,
+	},
+	[IORING_OP_WAITID] = {
+		.name			= "WAITID",
+	},
+	[IORING_OP_FUTEX_WAIT] = {
+		.name			= "FUTEX_WAIT",
+	},
+	[IORING_OP_FUTEX_WAKE] = {
+		.name			= "FUTEX_WAKE",
+	},
+	[IORING_OP_FUTEX_WAITV] = {
+		.name			= "FUTEX_WAITV",
+	},
+	[IORING_OP_FIXED_FD_INSTALL] = {
+		.name			= "FIXED_FD_INSTALL",
+	},
+	[IORING_OP_FTRUNCATE] = {
+		.name			= "FTRUNCATE",
+	},
+	[IORING_OP_BIND] = {
+		.name			= "BIND",
+#if defined(CONFIG_NET)
+		.async_size		= sizeof(struct sockaddr_storage),
+#endif
+	},
+	[IORING_OP_LISTEN] = {
+		.name			= "LISTEN",
 	},
 };
 

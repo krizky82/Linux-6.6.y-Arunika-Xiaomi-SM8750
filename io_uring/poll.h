@@ -40,3 +40,12 @@ bool io_poll_remove_all(struct io_ring_ctx *ctx, struct task_struct *tsk,
 void io_apoll_cache_free(struct io_cache_entry *entry);
 
 void io_poll_task_func(struct io_kiocb *req, struct io_tw_state *ts);
+
+/*
+ * Make the multishot poll loop run once more, as more data may be ready
+ * without a new wakeup (upstream 6.8+).
+ */
+static inline void io_poll_multishot_retry(struct io_kiocb *req)
+{
+	atomic_inc(&req->poll_refs);
+}
