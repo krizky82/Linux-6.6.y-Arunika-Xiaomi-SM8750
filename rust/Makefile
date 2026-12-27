@@ -268,8 +268,11 @@ rusttest-kernel: $(src)/kernel/lib.rs rusttest-prepare \
 
 ifdef CONFIG_CC_IS_CLANG
 # bindgen's libclang can be older than $(CC): drop CPU tuning it may not
-# know and ignore warning options it does not have yet.
-bindgen_c_flags = $(filter-out -mtune=%, $(c_flags)) -Wno-unknown-warning-option
+# know and ignore warning options it does not have yet. -fno-builtin: from
+# clang 23 on, builtins such as strlen() return a PredefinedSugar size_t,
+# which bindgen up to 0.73.2 turns into an opaque array (rust-bindgen #3509,
+# fixed after that release); it only changes how bindgen reads the headers.
+bindgen_c_flags = $(filter-out -mtune=%, $(c_flags)) -Wno-unknown-warning-option -fno-builtin
 else
 # bindgen relies on libclang to parse C. Ideally, bindgen would support a GCC
 # plugin backend and/or the Clang driver would be perfectly compatible with GCC.
