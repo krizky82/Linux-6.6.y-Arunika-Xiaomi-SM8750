@@ -47,7 +47,6 @@ uint __read_mostly sched_burst_cache_lifetime   = 75000000;
 
 uint __read_mostly sched_credit_cap_us = 16000;
 
-static int __maybe_unused maxval_prio    =   39;
 static int __maybe_unused maxval_6_bits  =   63;
 static int __maybe_unused maxval_8_bits  =  255;
 static int __maybe_unused maxval_12_bits = 4095;
@@ -57,8 +56,48 @@ static int __maybe_unused maxval_1_million = 1000000;
 #define MAX_BURST_PENALTY ((40U << 8) - 1)
 #define BURST_CACHE_SAMPLE_LIMIT 63
 #define BURST_CACHE_SCAN_LIMIT (BURST_CACHE_SAMPLE_LIMIT * 2)
+#define BURST_CACHE_THREAD_LIMIT 126
 
 static u32 bore_reciprocal_lut[BURST_CACHE_SAMPLE_LIMIT + 1];
+
+/*
+ * BORE 7.0.6: on 64-bit, burst penalties may push a task up to 7 levels
+ * below nice 19. Weights are kept in 2^-10 fixed point so the extra levels
+ * (each ~1.25x lighter, like the nice table) fit; sched_prio_to_weight[]
+ * and sched_prio_to_wmult[] themselves (GKI ABI) are unchanged.
+ */
+#ifdef CONFIG_64BIT
+#define BORE_PRIO_EXT 7
+#else
+#define BORE_PRIO_EXT 0
+#endif
+#define BORE_MAX_PRIO (NICE_WIDTH - 1 + BORE_PRIO_EXT)
+
+static const u32 bore_ext_weight_fp[] = {
+	12288, 9830, 7864, 6291, 5033, 4027, 3221,
+};
+
+static const u32 bore_ext_wmult[] = {
+	357913941, 447410632, 559263290, 699101337,
+	873841945, 1092139685, 1365428908,
+};
+
+static inline u32 prio_weight_fp(int prio) {
+	if (prio < NICE_WIDTH)
+		return (u32)sched_prio_to_weight[prio] << 10;
+	return bore_ext_weight_fp[prio - NICE_WIDTH];
+}
+
+static inline u32 prio_wmult(int prio) {
+	if (prio < NICE_WIDTH)
+		return sched_prio_to_wmult[prio];
+	return bore_ext_wmult[prio - NICE_WIDTH];
+}
+
+void load_weight_of_prio_bore(int prio, struct load_weight *lw) {
+	lw->weight     = prio_weight_fp(prio) >> (20 - NICE_0_LOAD_SHIFT);
+	lw->inv_weight = prio_wmult(prio);
+}
 
 DEFINE_STATIC_KEY_TRUE(sched_burst_inherit_key);
 DEFINE_STATIC_KEY_TRUE(sched_burst_ancestor_key);
@@ -114,8 +153,8 @@ static inline u32 calc_burst_penalty(u64 burst_time) {
 
 static inline u64 rescale_slice(u64 delta, u8 old_prio, u8 new_prio) {
 	u64 unscaled, rescaled;
-	unscaled = mul_u64_u32_shr(delta   , sched_prio_to_weight[old_prio], 10);
-	rescaled = mul_u64_u32_shr(unscaled, sched_prio_to_wmult [new_prio], 22);
+	unscaled = mul_u64_u32_shr(delta   , prio_weight_fp(old_prio), 20);
+	rescaled = mul_u64_u32_shr(unscaled, prio_wmult    (new_prio), 22);
 	return rescaled;
 }
 
@@ -143,15 +182,16 @@ static void reweight_task_by_prio(struct task_struct *p, int prio, bool attached
 	if (task_has_idle_policy(p)) return;
 
 	struct sched_entity *se = &p->se;
-	unsigned long weight = scale_load(sched_prio_to_weight[prio]);
+	struct load_weight lw;
 
+	load_weight_of_prio_bore(prio, &lw);
 	if (se->on_rq || attached) {
 		se->bore.stop_update = true;
-		reweight_entity(cfs_rq_of(se), se, weight);
+		reweight_entity(cfs_rq_of(se), se, lw.weight);
 		se->bore.stop_update = false;
 	} else
-		se->load.weight = weight;
-	se->load.inv_weight = sched_prio_to_wmult[prio];
+		se->load.weight = lw.weight;
+	se->load.inv_weight = lw.inv_weight;
 }
 
 u8 effective_prio_bore(struct task_struct *p) {
@@ -159,7 +199,7 @@ u8 effective_prio_bore(struct task_struct *p) {
 	if (static_branch_likely(&sched_bore_key))
 		prio += bore_score(p);
 	prio &= ~(prio >> 31);
-	s32 diff = prio - maxval_prio;
+	s32 diff = prio - BORE_MAX_PRIO;
 	prio -= (diff & ~(diff >> 31));
 	return (u8)prio;
 }
@@ -222,11 +262,27 @@ static inline bool task_is_bore_eligible(struct task_struct *p)
 #define for_each_child_task(p, t) \
 	list_for_each_entry(t, &(p)->children, sibling)
 
-static inline u32 count_children_upto2(struct task_struct *p) {
-	struct list_head *head = &p->children;
-	struct list_head *first = READ_ONCE(head->next);
-	struct list_head *second = READ_ONCE(first->next);
-	return (first != head) + (second != head);
+/*
+ * BORE 7.0.6: children are counted and sampled over the whole thread group
+ * (fork() from any thread lands in that thread's ->children), at most
+ * BURST_CACHE_THREAD_LIMIT threads. The real_parent check skips a child
+ * that is being reparented; under tasklist_lock it cannot be, but it is
+ * kept as upstream has it.
+ */
+static bool has_more_children(struct task_struct *p, u32 limit)
+{
+	struct task_struct *thread = p, *child;
+	u32 count = 0, thread_count = 0;
+
+	do {
+		for_each_child_task(thread, child) {
+			if (child->real_parent != thread) break;
+			if (++count > limit) return true;
+		}
+		thread = next_thread(thread);
+	} while (thread != p && ++thread_count < BURST_CACHE_THREAD_LIMIT);
+
+	return false;
 }
 
 static inline bool burst_cache_expired(struct bore_bc *bc, u64 now) {
@@ -249,6 +305,39 @@ static void update_burst_cache(struct bore_bc *bc,
 	WRITE_ONCE(bc->value, new_bc.value);
 }
 
+/*
+ * The subtree cache lives in the thread group leader (BORE 7.0.6), so all
+ * threads of a process share one sample of its children. @use_leaves:
+ * sample each child's chain of first children down to a leaf (the hub
+ * walk), as 7.0.6 does.
+ */
+static void update_subtree_cache(struct task_struct *p, bool use_leaves, u64 now) {
+	struct task_struct *leader = p->group_leader, *thread = p, *child;
+	u32 count = 0, total = 0, scan_count = 0, thread_count = 0;
+
+	do {
+		for_each_child_task(thread, child) {
+			if (child->real_parent != thread) break;
+			if (count >= BURST_CACHE_SAMPLE_LIMIT) goto done;
+			if (scan_count++ >= BURST_CACHE_SCAN_LIMIT) goto done;
+
+			struct task_struct *sample = child;
+			if (use_leaves)
+				for (struct task_struct *next;
+						(next = list_first_entry_or_null(&sample->children,
+							struct task_struct, sibling));
+						sample = next) {}
+
+			if (!task_is_bore_eligible(sample)) continue;
+			count++;
+			total += sample->se.bore.penalty;
+		}
+		thread = next_thread(thread);
+	} while (thread != p && ++thread_count < BURST_CACHE_THREAD_LIMIT);
+done:
+	update_burst_cache(bore_subtree(leader), leader, count, total, now);
+}
+
 static u32 inherit_from_parent(struct task_struct *parent,
 				u64 clone_flags, u64 now) {
 	struct bore_bc bc_val;
@@ -256,22 +345,10 @@ static u32 inherit_from_parent(struct task_struct *parent,
 	if (clone_flags & CLONE_PARENT)
 		parent = parent->real_parent;
 
-	struct bore_bc *bc = bore_subtree(parent);
+	struct bore_bc *bc = bore_subtree(parent->group_leader);
 
-	if (burst_cache_expired(bc, now)) {
-		struct task_struct *child;
-		u32 count = 0, total = 0, scan_count = 0;
-		for_each_child_task(parent, child) {
-			if (count >= BURST_CACHE_SAMPLE_LIMIT) break;
-			if (scan_count++ >= BURST_CACHE_SCAN_LIMIT) break;
-
-			if (!task_is_bore_eligible(child)) continue;
-			count++;
-			total += child->se.bore.penalty;
-		}
-
-		update_burst_cache(bc, parent, count, total, now);
-	}
+	if (burst_cache_expired(bc, now))
+		update_subtree_cache(parent, false, now);
 
 	bc_val.value = READ_ONCE(bc->value);
 	return (u32)bc_val.penalty;
@@ -281,43 +358,23 @@ static u32 inherit_from_ancestor_hub(struct task_struct *parent,
 				      u64 clone_flags, u64 now) {
 	struct bore_bc bc_val;
 	struct task_struct *ancestor = parent;
-	u32 sole_child_count = 0;
+	u32 known_children = 0;
 
 	if (clone_flags & CLONE_PARENT) {
 		ancestor = ancestor->real_parent;
-		sole_child_count = 1;
+		known_children = 1;
 	}
 
 	for (struct task_struct *next;
 			(next = ancestor->real_parent) != ancestor &&
-			count_children_upto2(ancestor) <= sole_child_count;
-			ancestor = next, sole_child_count = 1) {}
+			burst_cache_expired(bore_subtree(ancestor->group_leader), now) &&
+			!has_more_children(ancestor, known_children);
+			ancestor = next, known_children = 1) {}
 
-	struct bore_bc *bc = bore_subtree(ancestor);
+	struct bore_bc *bc = bore_subtree(ancestor->group_leader);
 
-	if (burst_cache_expired(bc, now)) {
-		struct task_struct *direct_child;
-		u32 count = 0, total = 0, scan_count = 0;
-		for_each_child_task(ancestor, direct_child) {
-			if (count >= BURST_CACHE_SAMPLE_LIMIT) break;
-			if (scan_count++ >= BURST_CACHE_SCAN_LIMIT) break;
-
-			struct task_struct *descendant = direct_child;
-			while (count_children_upto2(descendant) == 1) {
-				struct task_struct *next_descendant =
-					list_first_entry_or_null(&descendant->children,
-								 struct task_struct, sibling);
-				if (!next_descendant) break;
-				descendant = next_descendant;
-			}
-
-			if (!task_is_bore_eligible(descendant)) continue;
-			count++;
-			total += descendant->se.bore.penalty;
-		}
-
-		update_burst_cache(bc, ancestor, count, total, now);
-	}
+	if (burst_cache_expired(bc, now))
+		update_subtree_cache(ancestor, true, now);
 
 	bc_val.value = READ_ONCE(bc->value);
 	return (u32)bc_val.penalty;

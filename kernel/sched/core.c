@@ -1367,8 +1367,13 @@ static void set_load_weight(struct task_struct *p, bool update_load)
 		lw.weight = scale_load(WEIGHT_IDLEPRIO);
 		lw.inv_weight = WMULT_IDLEPRIO;
 	} else {
+#ifdef CONFIG_SCHED_BORE
+		/* BORE 7.0.6: prio may go up to 7 levels below nice 19 */
+		load_weight_of_prio_bore(prio, &lw);
+#else
 		lw.weight = scale_load(sched_prio_to_weight[prio]);
 		lw.inv_weight = sched_prio_to_wmult[prio];
+#endif
 	}
 
 	/*

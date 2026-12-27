@@ -7037,7 +7037,14 @@ static void dequeue_task_fair(struct rq *rq, struct task_struct *p, int flags)
 		if (cfs_rq->curr == se)
 			update_curr(cfs_rq);
 		bore_note_sleep(p, rq_clock(rq));
-		restart_burst_bore(p);
+		/*
+		 * BORE 7.0.6: an uninterruptible sleep that is not I/O wait
+		 * (a lock, a page fault) does not end the burst.
+		 */
+		if (p->in_iowait ||
+		    !(READ_ONCE(p->__state) &
+		      (TASK_UNINTERRUPTIBLE | TASK_RTLOCK_WAIT)))
+			restart_burst_bore(p);
 	}
 #endif // CONFIG_SCHED_BORE
 
@@ -13169,7 +13176,13 @@ static void attach_task_cfs_rq(struct task_struct *p)
 static void switched_from_fair(struct rq *rq, struct task_struct *p)
 {
 #ifdef CONFIG_SCHED_BORE
-	reset_task_bore(p);	/* also clears rel_deadline */
+	/*
+	 * BORE 7.0.6 keeps the burst history across a class switch (a PI
+	 * boost, a short SCHED_FIFO stint); switched_to_fair() re-syncs the
+	 * weight. Only drop the saved relative deadline, which belongs to the
+	 * fair class placement.
+	 */
+	p->se.bore.rel_deadline = 0;
 #endif // CONFIG_SCHED_BORE
 	detach_task_cfs_rq(p);
 }
@@ -13179,10 +13192,9 @@ static void switched_to_fair(struct rq *rq, struct task_struct *p)
 	attach_task_cfs_rq(p);
 #ifdef CONFIG_SCHED_BORE
 	/*
-	 * switched_from_fair() reset the BORE penalty, but a PI deboost
-	 * (rt_mutex_setprio()) returns here without set_load_weight(): the
-	 * weight would stay at the old penalized value until the penalty
-	 * next changed level. Match it to the current effective priority.
+	 * A PI deboost (rt_mutex_setprio()) returns here without
+	 * set_load_weight(): match the weight to the current effective
+	 * priority (upstream 7.0.6 calls set_load_weight() here).
 	 */
 	bore_sync_weight(p);
 #endif
