@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0
+#include <linux/exportfs.h>
 #include <linux/file.h>
 #include <linux/fs.h>
 #include <linux/cgroup.h>
@@ -594,25 +595,35 @@ static struct file_system_type pidfs_type = {
 	.kill_sb		= kill_anon_super,
 };
 
-struct file *pidfs_alloc_file(struct pid *pid, unsigned int flags)
+/* Get the one dentry of @pid. Doesn't consume the caller's reference on it. */
+static struct dentry *pidfs_get_dentry(struct pid *pid)
 {
 	struct dentry **stashed = &pid_ext(pid)->stashed;
-	struct dentry *dentry;
+	struct dentry *dentry, *res;
+
+	/* See if dentry can be reused. */
+	res = get_stashed_dentry(stashed);
+	if (res)
+		return res;
+
+	dentry = pidfs_alloc_dentry(stashed, pidfs_mnt->mnt_sb, get_pid(pid));
+	if (IS_ERR(dentry))
+		return dentry;
+
+	res = stash_dentry(stashed, dentry);
+	if (res != dentry)
+		dput(dentry);
+	return res;
+}
+
+struct file *pidfs_alloc_file(struct pid *pid, unsigned int flags)
+{
 	struct file *pidfd_file;
 	struct path path;
 
-	/* See if dentry can be reused. */
-	path.dentry = get_stashed_dentry(stashed);
-	if (!path.dentry) {
-		dentry = pidfs_alloc_dentry(stashed, pidfs_mnt->mnt_sb,
-					    get_pid(pid));
-		if (IS_ERR(dentry))
-			return ERR_CAST(dentry);
-
-		path.dentry = stash_dentry(stashed, dentry);
-		if (path.dentry != dentry)
-			dput(dentry);
-	}
+	path.dentry = pidfs_get_dentry(pid);
+	if (IS_ERR(path.dentry))
+		return ERR_CAST(path.dentry);
 	path.mnt = mntget(pidfs_mnt);
 
 	pidfd_file = dentry_open(&path, flags, current_cred());
@@ -620,9 +631,100 @@ struct file *pidfs_alloc_file(struct pid *pid, unsigned int flags)
 	return pidfd_file;
 }
 
+/* A file handle is the 64 bit inode number, which is never used again. */
+static int pidfs_encode_fh(struct inode *inode, u32 *fh, int *max_len,
+			   struct inode *parent)
+{
+	struct pid *pid = inode->i_private;
+
+	if (*max_len < 2) {
+		*max_len = 2;
+		return FILEID_INVALID;
+	}
+
+	*max_len = 2;
+	*(u64 *)fh = pid_ext(pid)->ino;
+	return FILEID_KERNFS;
+}
+
+static struct dentry *pidfs_fh_to_dentry(struct super_block *sb,
+					 struct fid *fid, int fh_len,
+					 int fh_type)
+{
+	struct dentry *dentry = NULL;
+	struct pid *pid;
+
+	if (fh_len < 2 || fh_type != FILEID_KERNFS)
+		return NULL;
+
+	pid = pidfs_ino_get_pid(*(u64 *)fid);
+	if (!pid)
+		return NULL;
+
+	/* Within our pid namespace hierarchy? */
+	if (pid_vnr(pid))
+		dentry = pidfs_get_dentry(pid);
+
+	put_pid(pid);
+	return dentry;
+}
+
+static const struct export_operations pidfs_export_operations = {
+	.encode_fh	= pidfs_encode_fh,
+	.fh_to_dentry	= pidfs_fh_to_dentry,
+};
+
+bool is_pidfs_sb(const struct super_block *sb)
+{
+	return sb == pidfs_mnt->mnt_sb;
+}
+
+struct vfsmount *pidfs_get_mnt(void)
+{
+	return mntget(pidfs_mnt);
+}
+
+/*
+ * Make sure that we reject any nonsensical flags that users pass via
+ * open_by_handle_at(). Note that PIDFD_THREAD is defined as O_EXCL, and
+ * PIDFD_NONBLOCK as O_NONBLOCK.
+ */
+#define VALID_FILE_HANDLE_OPEN_FLAGS \
+	(O_RDONLY | O_WRONLY | O_RDWR | O_NONBLOCK | O_CLOEXEC | O_EXCL)
+
+int pidfs_export_permission(unsigned int oflags)
+{
+	if (oflags & ~(VALID_FILE_HANDLE_OPEN_FLAGS | O_LARGEFILE))
+		return -EINVAL;
+
+	/*
+	 * pidfs_fh_to_dentry() will verify that the struct pid is part of the
+	 * caller's pid namespace hierarchy, just like pidfd_open() does. No
+	 * further permission checks are needed.
+	 */
+	return 0;
+}
+
+struct file *pidfs_export_open(const struct path *path, unsigned int oflags)
+{
+	struct file *file;
+
+	/*
+	 * Clear O_LARGEFILE as open_by_handle_at() forces it and raise
+	 * O_RDWR as pidfds always are.
+	 */
+	oflags &= ~O_LARGEFILE;
+	file = dentry_open(path, oflags | O_RDWR, current_cred());
+	/* Opening a file drops O_EXCL, which is PIDFD_THREAD. Put it back. */
+	if (!IS_ERR(file))
+		file->f_flags |= oflags & PIDFD_THREAD;
+	return file;
+}
+
 void __init pidfs_init(void)
 {
 	pidfs_mnt = kern_mount(&pidfs_type);
 	if (IS_ERR(pidfs_mnt))
 		panic("Failed to mount pidfs pseudo filesystem");
+	pidfs_mnt->mnt_sb->s_export_op = &pidfs_export_operations;
 }
