@@ -442,6 +442,9 @@ SYSCALL_DEFINE4(rseq, struct rseq __user *, rseq, u32, rseq_len,
 	    (rseq_len != ORIG_RSEQ_SIZE && (!IS_ALIGNED((unsigned long)rseq, __alignof__(*rseq)) ||
 					    rseq_len < offsetof(struct rseq, end))))
 		return -EINVAL;
+	/* Arunika: task_struct::rseq_len has 16 bits, see there */
+	if (rseq_len > U16_MAX)
+		return -EINVAL;
 	if (!access_ok(rseq, rseq_len))
 		return -EFAULT;
 

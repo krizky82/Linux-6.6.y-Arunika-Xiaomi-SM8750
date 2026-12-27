@@ -1061,8 +1061,10 @@ config RT_GROUP_SCHED
 
 endif #CGROUP_SCHED
 
+# Arunika: needs fields in mm_struct, task_struct and struct rq, which would
+# change the KMI. Without it rseq reports the CPU number as mm_cid.
 config SCHED_MM_CID
-	def_bool y
+	def_bool n
 	depends on SMP && RSEQ
 
 config UCLAMP_TASK_GROUP

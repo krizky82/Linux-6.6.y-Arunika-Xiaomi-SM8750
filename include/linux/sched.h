@@ -1372,17 +1372,6 @@ struct task_struct {
 	unsigned long			numa_pages_migrated;
 #endif /* CONFIG_NUMA_BALANCING */
 
-#ifdef CONFIG_RSEQ
-	struct rseq __user *rseq;
-	u32 rseq_len;
-	u32 rseq_sig;
-	/*
-	 * RmW on rseq_event_mask must be performed atomically
-	 * with respect to preemption.
-	 */
-	unsigned long rseq_event_mask;
-#endif
-
 #ifdef CONFIG_SCHED_MM_CID
 	int				mm_cid;		/* Current cid in mm */
 	int				last_mm_cid;	/* Most recent cid in mm */
@@ -1615,8 +1604,25 @@ struct task_struct {
 	ANDROID_KABI_RESERVE(5);
 #endif
 	ANDROID_KABI_RESERVE(6);
+#ifdef CONFIG_RSEQ
+	/*
+	 * Arunika: GKI builds without rseq, so its fields can not go where
+	 * mainline has them. Packed into the last two reserved words.
+	 */
+	ANDROID_KABI_USE(7, struct rseq __user *rseq);
+	ANDROID_KABI_USE(8, struct {
+		u32 rseq_sig;
+		u16 rseq_len;
+		/*
+		 * RmW on rseq_event_mask must be performed atomically
+		 * with respect to preemption.
+		 */
+		u16 rseq_event_mask;
+		});
+#else
 	ANDROID_KABI_RESERVE(7);
 	ANDROID_KABI_RESERVE(8);
+#endif
 
 #ifdef CONFIG_RV
 	/*
@@ -2465,21 +2471,21 @@ static inline void rseq_signal_deliver(struct ksignal *ksig,
 				       struct pt_regs *regs)
 {
 	scoped_guard(RSEQ_EVENT_GUARD)
-		__set_bit(RSEQ_EVENT_SIGNAL_BIT, &current->rseq_event_mask);
+		current->rseq_event_mask |= RSEQ_EVENT_SIGNAL;
 	rseq_handle_notify_resume(ksig, regs);
 }
 
 /* rseq_preempt() requires preemption to be disabled. */
 static inline void rseq_preempt(struct task_struct *t)
 {
-	__set_bit(RSEQ_EVENT_PREEMPT_BIT, &t->rseq_event_mask);
+	t->rseq_event_mask |= RSEQ_EVENT_PREEMPT;
 	rseq_set_notify_resume(t);
 }
 
 /* rseq_migrate() requires preemption to be disabled. */
 static inline void rseq_migrate(struct task_struct *t)
 {
-	__set_bit(RSEQ_EVENT_MIGRATE_BIT, &t->rseq_event_mask);
+	t->rseq_event_mask |= RSEQ_EVENT_MIGRATE;
 	rseq_set_notify_resume(t);
 }
 
