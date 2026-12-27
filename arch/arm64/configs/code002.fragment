@@ -214,3 +214,29 @@ CONFIG_XFS_POSIX_ACL=y
 CONFIG_BLK_DEV_NBD=y
 CONFIG_AUTOFS_FS=y
 CONFIG_SECURITY_YAMA=y
+
+# ===== Container features, batch 2 (built in) =====
+# snaps and other SquashFS images (XZ, ZSTD, LZ4, LZO, xattrs); the nftables
+# expressions firewalld, ufw, Docker and libvirt use (reject, log, limit,
+# quota, inet fib) and the iptables CHECKSUM target; AF_ALG for iwd,
+# cryptsetup and libkcapi; UDF and HFS+ for discs and USB drives. None of
+# these is in Xiaomi's vendor modules.
+CONFIG_SQUASHFS_XATTR=y
+CONFIG_SQUASHFS_ZLIB=y
+CONFIG_SQUASHFS_LZ4=y
+CONFIG_SQUASHFS_LZO=y
+CONFIG_SQUASHFS_XZ=y
+CONFIG_SQUASHFS_ZSTD=y
+CONFIG_NFT_REJECT=y
+CONFIG_NFT_LOG=y
+CONFIG_NFT_LIMIT=y
+CONFIG_NFT_QUOTA=y
+CONFIG_NFT_FIB_IPV6=y
+CONFIG_NFT_FIB_INET=y
+CONFIG_NETFILTER_XT_TARGET_CHECKSUM=y
+CONFIG_CRYPTO_USER_API_HASH=y
+CONFIG_CRYPTO_USER_API_SKCIPHER=y
+CONFIG_CRYPTO_USER_API_AEAD=y
+CONFIG_CRYPTO_USER_API_RNG=y
+CONFIG_UDF_FS=y
+CONFIG_HFSPLUS_FS=y
