@@ -67,6 +67,9 @@ int pid_max = PID_MAX_DEFAULT;
 /* Last pidfs inode number handed out; protected by pidmap_lock. */
 static u64 pidfs_ino = RESERVED_PIDS;
 
+/* All visible pids, sorted by pidfs inode number; protected by pidmap_lock. */
+static struct rb_root pidfs_ino_tree = RB_ROOT;
+
 int pid_max_min = RESERVED_PIDS + 1;
 int pid_max_max = PID_MAX_LIMIT;
 
@@ -108,6 +111,54 @@ EXPORT_SYMBOL_GPL(init_pid_ns);
  */
 
 static  __cacheline_aligned_in_smp DEFINE_SPINLOCK(pidmap_lock);
+
+static void pidfs_add_pid(struct pid *pid)
+{
+	struct pid_ext *ext = pid_ext(pid);
+	struct rb_node **link = &pidfs_ino_tree.rb_node, *parent = NULL;
+
+	lockdep_assert_held(&pidmap_lock);
+
+	ext->pid = pid;
+	ext->ino = ++pidfs_ino;
+
+	/* Numbers only go up, so the new one always belongs at the far right. */
+	while (*link) {
+		parent = *link;
+		link = &parent->rb_right;
+	}
+	rb_link_node(&ext->ino_node, parent, link);
+	rb_insert_color(&ext->ino_node, &pidfs_ino_tree);
+}
+
+/*
+ * A pid in the tree still has the reference that free_pid() drops after it has
+ * taken the pid out, so taking another one under pidmap_lock is safe.
+ */
+struct pid *pidfs_ino_get_pid(u64 ino)
+{
+	struct pid *pid = NULL;
+	struct rb_node *node;
+	unsigned long flags;
+
+	spin_lock_irqsave(&pidmap_lock, flags);
+	node = pidfs_ino_tree.rb_node;
+	while (node) {
+		struct pid_ext *ext = rb_entry(node, struct pid_ext, ino_node);
+
+		if (ino < ext->ino) {
+			node = node->rb_left;
+		} else if (ino > ext->ino) {
+			node = node->rb_right;
+		} else {
+			pid = get_pid(ext->pid);
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&pidmap_lock, flags);
+
+	return pid;
+}
 
 void put_pid(struct pid *pid)
 {
@@ -158,6 +209,7 @@ void free_pid(struct pid *pid)
 
 		idr_remove(&ns->idr, upid->nr);
 	}
+	rb_erase(&pid_ext(pid)->ino_node, &pidfs_ino_tree);
 	spin_unlock_irqrestore(&pidmap_lock, flags);
 
 	call_rcu(&pid->rcu, delayed_put_pid);
@@ -277,7 +329,7 @@ struct pid *alloc_pid(struct pid_namespace *ns, pid_t *set_tid,
 	for (upid = pid->numbers + ns->level; upid >= pid->numbers; --upid)
 		if (!(upid->ns->pid_allocated & PIDNS_ADDING))
 			goto out_unlock;
-	pid_ext(pid)->ino = ++pidfs_ino;
+	pidfs_add_pid(pid);
 	for (upid = pid->numbers + ns->level; upid >= pid->numbers; --upid) {
 		/* Make the PID visible to find_pid_ns. */
 		idr_replace(&upid->ns->idr, pid, upid->nr);

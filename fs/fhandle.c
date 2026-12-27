@@ -9,6 +9,7 @@
 #include <linux/fs_struct.h>
 #include <linux/fsnotify.h>
 #include <linux/personality.h>
+#include <linux/pidfs.h>
 #include <linux/uaccess.h>
 #include <linux/compat.h>
 #include "internal.h"
@@ -143,6 +144,8 @@ static struct vfsmount *get_vfsmount_from_fd(int fd)
 		spin_lock(&fs->lock);
 		mnt = mntget(fs->pwd.mnt);
 		spin_unlock(&fs->lock);
+	} else if (fd == FD_PIDFS_ROOT) {
+		mnt = pidfs_get_mnt();
 	} else {
 		struct fd f = fdget(fd);
 		if (!f.file)
@@ -158,50 +161,45 @@ static int vfs_dentry_acceptable(void *context, struct dentry *dentry)
 	return 1;
 }
 
-static int do_handle_to_path(int mountdirfd, struct file_handle *handle,
-			     struct path *path)
+static int do_handle_to_path(struct file_handle *handle, struct path *path)
 {
-	int retval = 0;
 	int handle_dwords;
 
-	path->mnt = get_vfsmount_from_fd(mountdirfd);
-	if (IS_ERR(path->mnt)) {
-		retval = PTR_ERR(path->mnt);
-		goto out_err;
-	}
 	/* change the handle size to multiple of sizeof(u32) */
 	handle_dwords = handle->handle_bytes >> 2;
 	path->dentry = exportfs_decode_fh(path->mnt,
 					  (struct fid *)handle->f_handle,
 					  handle_dwords, handle->handle_type,
 					  vfs_dentry_acceptable, NULL);
-	if (IS_ERR(path->dentry)) {
-		retval = PTR_ERR(path->dentry);
-		goto out_mnt;
-	}
-	return 0;
-out_mnt:
-	mntput(path->mnt);
-out_err:
-	return retval;
+	return PTR_ERR_OR_ZERO(path->dentry);
 }
 
 static int handle_to_path(int mountdirfd, struct file_handle __user *ufh,
-		   struct path *path)
+		   struct path *path, unsigned int o_flags)
 {
 	int retval = 0;
 	struct file_handle f_handle;
 	struct file_handle *handle = NULL;
 
+	path->mnt = get_vfsmount_from_fd(mountdirfd);
+	if (IS_ERR(path->mnt))
+		return PTR_ERR(path->mnt);
+
 	/*
 	 * With handle we don't look at the execute bit on the
 	 * directory. Ideally we would like CAP_DAC_SEARCH.
 	 * But we don't have that
+	 *
+	 * A pidfs handle gives nothing that pidfd_open() doesn't, so pidfs
+	 * has its own rules.
 	 */
-	if (!capable(CAP_DAC_READ_SEARCH)) {
+	if (is_pidfs_sb(path->mnt->mnt_sb))
+		retval = pidfs_export_permission(o_flags);
+	else if (!capable(CAP_DAC_READ_SEARCH))
 		retval = -EPERM;
+	if (retval)
 		goto out_err;
-	}
+
 	if (copy_from_user(&f_handle, ufh, sizeof(struct file_handle))) {
 		retval = -EFAULT;
 		goto out_err;
@@ -226,11 +224,13 @@ static int handle_to_path(int mountdirfd, struct file_handle __user *ufh,
 		goto out_handle;
 	}
 
-	retval = do_handle_to_path(mountdirfd, handle, path);
+	retval = do_handle_to_path(handle, path);
 
 out_handle:
 	kfree(handle);
 out_err:
+	if (retval)
+		mntput(path->mnt);
 	return retval;
 }
 
@@ -242,7 +242,7 @@ static long do_handle_open(int mountdirfd, struct file_handle __user *ufh,
 	struct file *file;
 	int fd;
 
-	retval = handle_to_path(mountdirfd, ufh, &path);
+	retval = handle_to_path(mountdirfd, ufh, &path, open_flag);
 	if (retval)
 		return retval;
 
@@ -251,7 +251,10 @@ static long do_handle_open(int mountdirfd, struct file_handle __user *ufh,
 		path_put(&path);
 		return fd;
 	}
-	file = file_open_root(&path, "", open_flag, 0);
+	if (is_pidfs_sb(path.mnt->mnt_sb))
+		file = pidfs_export_open(&path, open_flag);
+	else
+		file = file_open_root(&path, "", open_flag, 0);
 	if (IS_ERR(file)) {
 		put_unused_fd(fd);
 		retval =  PTR_ERR(file);
