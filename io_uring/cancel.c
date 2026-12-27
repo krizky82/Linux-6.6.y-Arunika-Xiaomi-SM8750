@@ -16,6 +16,8 @@
 #include "poll.h"
 #include "timeout.h"
 #include "cancel.h"
+#include "futex.h"
+#include "waitid.h"
 
 struct io_cancel {
 	struct file			*file;
@@ -121,6 +123,14 @@ int io_try_cancel(struct io_uring_task *tctx, struct io_cancel_data *cd,
 	if (ret != -ENOENT)
 		return ret;
 
+	ret = io_waitid_cancel(ctx, cd, issue_flags);
+	if (ret != -ENOENT)
+		return ret;
+
+	ret = io_futex_cancel(ctx, cd, issue_flags);
+	if (ret != -ENOENT)
+		return ret;
+
 	spin_lock(&ctx->completion_lock);
 	if (!(cd->flags & IORING_ASYNC_CANCEL_FD))
 		ret = io_timeout_cancel(ctx, cd);
@@ -185,7 +195,8 @@ static int __io_async_cancel(struct io_cancel_data *cd,
 		if (ret != -ENOENT) {
 			if (!all)
 				break;
-			nr++;
+			/* futex and waitid return how many they cancelled */
+			nr += max(ret, 1);
 		}
 	}
 	io_ring_submit_unlock(ctx, issue_flags);

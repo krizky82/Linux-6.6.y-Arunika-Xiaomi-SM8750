@@ -382,6 +382,15 @@ struct io_ring_ctx {
 	unsigned short			n_sqe_pages;
 	struct page			**ring_pages;
 	struct page			**sqe_pages;
+#ifndef __GENKSYMS__
+	/*
+	 * Arunika: io_uring waitid/futex (6.7), at the end and hidden from
+	 * genksyms. Only io_uring allocates and uses io_ring_ctx; this keeps
+	 * the GKI CRCs of everything that reaches it through task_struct.
+	 */
+	struct hlist_head		futex_list;	/* under ->uring_lock */
+	struct hlist_head		waitid_list;	/* under ->uring_lock */
+#endif
 };
 
 struct io_tw_state {

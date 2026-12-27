@@ -34,6 +34,8 @@
 #include "cancel.h"
 #include "rw.h"
 #include "truncate.h"
+#include "futex.h"
+#include "waitid.h"
 
 static int io_no_issue(struct io_kiocb *req, unsigned int issue_flags)
 {
@@ -438,22 +440,33 @@ const struct io_issue_def io_issue_defs[] = {
 		.prep			= io_read_mshot_prep,
 		.issue			= io_read_mshot,
 	},
-	/* waitid and futex: opcode numbers reserved, not implemented yet */
 	[IORING_OP_WAITID] = {
-		.not_supported		= 1,
-		.prep			= io_eopnotsupp_prep,
+		.prep			= io_waitid_prep,
+		.issue			= io_waitid,
 	},
 	[IORING_OP_FUTEX_WAIT] = {
-		.not_supported		= 1,
+#if defined(CONFIG_FUTEX)
+		.prep			= io_futex_prep,
+		.issue			= io_futex_wait,
+#else
 		.prep			= io_eopnotsupp_prep,
+#endif
 	},
 	[IORING_OP_FUTEX_WAKE] = {
-		.not_supported		= 1,
+#if defined(CONFIG_FUTEX)
+		.prep			= io_futex_prep,
+		.issue			= io_futex_wake,
+#else
 		.prep			= io_eopnotsupp_prep,
+#endif
 	},
 	[IORING_OP_FUTEX_WAITV] = {
-		.not_supported		= 1,
+#if defined(CONFIG_FUTEX)
+		.prep			= io_futexv_prep,
+		.issue			= io_futexv_wait,
+#else
 		.prep			= io_eopnotsupp_prep,
+#endif
 	},
 	[IORING_OP_FIXED_FD_INSTALL] = {
 		.needs_file		= 1,
@@ -710,6 +723,7 @@ const struct io_cold_def io_cold_defs[] = {
 	},
 	[IORING_OP_WAITID] = {
 		.name			= "WAITID",
+		.async_size		= sizeof(struct io_waitid_async),
 	},
 	[IORING_OP_FUTEX_WAIT] = {
 		.name			= "FUTEX_WAIT",
