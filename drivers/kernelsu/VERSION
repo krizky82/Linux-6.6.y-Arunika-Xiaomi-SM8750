@@ -3,7 +3,8 @@ BakaSU (https://github.com/Baka-SU/BakaSU) kernel/ directory
   version 35351 (30000 + 4651 commits + 700), name v1.0.0-4ccbfff0, pinned in Kbuild
   A KernelSU-based root with built-in SUSFS (CONFIG_KSU_SUSFS inline hook).
 SUSFS kernel-side (https://gitlab.com/simonpunk/susfs4ksu, branch gki-android15-6.6)
-  commit  5391c3b97e52e2b3554893cec6ee57f9f921dd61 (2026-12-18, SUSFS v2.4.0)
+  commit  77173251 (2026-12-29, SUSFS v2.4.0); kernel side unchanged since
+          5391c3b9 except the selinuxfs READ_ONCE/WRITE_ONCE hunk
   fs/susfs.c + include/linux/susfs*.h + 50_add_susfs_in_gki-android15-6.6.patch
   applied to the kernel tree (flavor-agnostic; no 10_enable needed - BakaSU
   ships the KSU-side SUSFS wiring).

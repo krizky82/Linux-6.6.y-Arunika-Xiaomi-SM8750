@@ -231,9 +231,8 @@ static int sel_open_handle_status(struct inode *inode, struct file *filp)
 
 #ifdef CONFIG_KSU_SUSFS
 	if (likely(current_uid().val >= 10000 && ksu_selinux_hide_running)) {
-		void *data = fake_status;
-		if (data) {
-			filp->private_data = data;
+		if (READ_ONCE(fake_status)) {
+			WRITE_ONCE(filp->private_data, fake_status);
 			return 0;
 		}
 	}
@@ -246,7 +245,7 @@ static int sel_open_handle_status(struct inode *inode, struct file *filp)
 
 #ifdef CONFIG_KSU_SUSFS
 	if (static_branch_unlikely(&fake_status_initialize_key)) {
-		if (!fake_status)
+		if (!READ_ONCE(fake_status))
 			initialize_fake_status();
 	}
 #endif // #ifdef CONFIG_KSU_SUSFS
