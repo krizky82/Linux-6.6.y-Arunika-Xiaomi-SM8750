@@ -14,9 +14,9 @@ NOMOUNT_COMMITS := $(shell \
     fi)
 
 # Vendored into fs/nomount (no NoMount .git here): pin the commit count of
-# NoMount dev 3c8e224 (895 commits), so the version reads "24 (895)".
+# NoMount dev 175bb6f (901 commits), so the version reads "24 (901)".
 ifeq ($(NOMOUNT_COMMITS),)
-NOMOUNT_COMMITS := 895
+NOMOUNT_COMMITS := 901
 endif
 
 ifneq ($(NOMOUNT_COMMITS),)
@@ -33,6 +33,14 @@ endif
 # Older kernels may backport the four-argument statx/getattr API.
 ifeq ($(shell grep -qE 'vfs_getattr_nosec([^;]*,){3}' $(srctree)/include/linux/fs.h 2>/dev/null && echo 1 || echo 0),1)
 ccflags-y += -DNM_HAS_GETATTR_REQUEST_MASK
+endif
+
+# struct kstat attribute fields may be partially backported.
+ifeq ($(shell grep -qE '\battributes;' $(srctree)/include/linux/stat.h 2>/dev/null && echo 1 || echo 0),1)
+ccflags-y += -DNM_HAS_KSTAT_ATTRIBUTES
+endif
+ifeq ($(shell grep -qE '\battributes_mask;' $(srctree)/include/linux/stat.h 2>/dev/null && echo 1 || echo 0),1)
+ccflags-y += -DNM_HAS_KSTAT_ATTRIBUTES_MASK
 endif
 
 # Some downstream kernels remove ->iterate from file_operations while
