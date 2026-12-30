@@ -841,8 +841,11 @@ __SYSCALL(__NR_listmount, sys_listmount)
 #define __NR_mseal 462
 __SYSCALL(__NR_mseal, sys_mseal)
 
+#define __NR_open_tree_attr 467
+__SYSCALL(__NR_open_tree_attr, sys_open_tree_attr)
+
 #undef __NR_syscalls
-#define __NR_syscalls 463
+#define __NR_syscalls 468
 
 /*
  * 32 bit systems traditionally used different

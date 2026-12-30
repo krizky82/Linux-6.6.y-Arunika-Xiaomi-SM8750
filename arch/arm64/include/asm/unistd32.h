@@ -923,6 +923,8 @@ __SYSCALL(__NR_statmount, sys_statmount)
 __SYSCALL(__NR_listmount, sys_listmount)
 #define __NR_mseal 462
 __SYSCALL(__NR_mseal, sys_mseal)
+#define __NR_open_tree_attr 467
+__SYSCALL(__NR_open_tree_attr, sys_open_tree_attr)
 
 /*
  * Please add new compat syscalls above this comment and update
